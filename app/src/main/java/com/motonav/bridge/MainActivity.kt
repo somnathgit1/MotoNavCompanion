@@ -40,6 +40,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun startNav() {
+            MotoNavBridgeService.instance?.startActiveNavigation()
+        }
+
+        @JavascriptInterface
         fun stopNav() {
             MotoNavBridgeService.instance?.stopBuiltInNavigation()
         }
@@ -139,6 +144,7 @@ class MainActivity : AppCompatActivity() {
                         put("navStatus", MotoNavBridgeService.navStatusText)
                         put("routeTitle", MotoNavBridgeService.routeSummaryTitle)
                         put("active", MotoNavBridgeService.isRouteActive)
+                        put("preview", MotoNavBridgeService.isRoutePreview)
                         put("turn", MotoNavBridgeService.nextTurnBanner)
                         put("eta", MotoNavBridgeService.etaSummary)
                         put("lat", MotoNavBridgeService.liveLat)
@@ -302,11 +308,15 @@ class MainActivity : AppCompatActivity() {
       padding: 12px 16px; display: flex; align-items: center; justify-content: space-between;
       box-shadow: 0 -4px 20px rgba(0,0,0,0.65);
     }
-    .eta-main { font-size: 20px; font-weight: 900; color: #81C995; }
-    .eta-sub { font-size: 12px; color: #9AA0A6; font-weight: 600; margin-top: 1px; }
+    .eta-main { font-size: 19px; font-weight: 900; color: #81C995; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .eta-sub { font-size: 12px; color: #9AA0A6; font-weight: 600; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .btn-start-nav {
+      background: #0F9D58; color: #FFF; border: none; border-radius: 99px;
+      padding: 10px 18px; font-size: 13px; font-weight: 900; margin-right: 6px;
+    }
     .btn-exit-nav {
       background: #EA4335; color: #FFF; border: none; border-radius: 99px;
-      padding: 10px 18px; font-size: 13px; font-weight: 900;
+      padding: 10px 16px; font-size: 13px; font-weight: 900;
     }
     .btn-steps-nav {
       background: #303134; color: #8AB4F8; border: none; border-radius: 99px;
@@ -387,7 +397,7 @@ class MainActivity : AppCompatActivity() {
         <div class="ft-row">
           <div class="ft-dot-b"></div>
           <input id="toBox" type="text" placeholder="Choose destination" oninput="onTypeSearch(this.value)" />
-          <button class="gmap-go-btn" onclick="startFromTo()">START</button>
+          <button class="gmap-go-btn" onclick="startFromTo()">FIND</button>
         </div>
       </div>
 
@@ -417,13 +427,17 @@ class MainActivity : AppCompatActivity() {
     </div>
 
     <div class="gmap-bottom-card">
-      <div>
+      <div style="flex:1; overflow:hidden; padding-right:8px;">
         <div class="eta-main" id="bottomEtaMain">Ready to Ride</div>
         <div class="eta-sub" id="bottomEtaSub">Tap map or search destination</div>
       </div>
+      <div id="previewNavBtns" style="display:none; align-items:center;">
+        <button class="btn-start-nav" onclick="AndroidBridge.startNav()">▶ Start</button>
+        <button class="btn-exit-nav" onclick="AndroidBridge.stopNav()">Cancel</button>
+      </div>
       <div id="activeNavBtns" style="display:none; align-items:center;">
         <button class="btn-steps-nav" onclick="openStepsDrawer()">Steps</button>
-        <button class="btn-exit-nav" onclick="AndroidBridge.stopNav()">Exit</button>
+        <button class="btn-exit-nav" onclick="AndroidBridge.stopNav()">End</button>
       </div>
     </div>
 
@@ -513,7 +527,7 @@ class MainActivity : AppCompatActivity() {
     ];
 
     let styleIdx = 0, autoFollow = true, is3DTilt = true, lastPolyStr = "", lastStepsStr = "", initialCentered = false;
-    let currentLat = 22.5726, currentLon = 88.3639, currentBearing = 0, cachedRouteGeoJson = null;
+    let currentLat = 22.5726, currentLon = 88.3639, currentBearing = 0, cachedRouteGeoJson = null, wasNavActive = false;
 
     const map = new maplibregl.Map({
       container: 'map',
@@ -693,9 +707,15 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('hudBleText').innerText = d.ble;
       document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
 
+      if (d.active && !wasNavActive) {
+        recenterCamera();
+      }
+      wasNavActive = Boolean(d.active);
+
       if (d.active) {
         document.getElementById('idleSearchWrap').style.display = 'none';
         document.getElementById('activeTurnBanner').style.display = 'flex';
+        document.getElementById('previewNavBtns').style.display = 'none';
         document.getElementById('activeNavBtns').style.display = 'flex';
 
         const parts = (d.turn || '200 m • Route').split('•');
@@ -703,10 +723,20 @@ class MainActivity : AppCompatActivity() {
         document.getElementById('bannerRoad').innerText = (parts[1] || d.routeTitle || 'Navigating').trim();
         document.getElementById('bottomEtaMain').innerText = d.eta || d.navStatus;
         document.getElementById('bottomEtaSub').innerText = (d.routeTitle || 'Active Route') + ' • ESP32: ' + d.ble;
+      } else if (d.preview) {
+        document.getElementById('idleSearchWrap').style.display = 'flex';
+        document.getElementById('activeTurnBanner').style.display = 'none';
+        document.getElementById('previewNavBtns').style.display = 'flex';
+        document.getElementById('activeNavBtns').style.display = 'none';
+
+        document.getElementById('bottomEtaMain').innerText = d.eta || 'Route Preview';
+        document.getElementById('bottomEtaSub').innerText = d.routeTitle || 'Tap Start to begin';
       } else {
         document.getElementById('idleSearchWrap').style.display = 'flex';
         document.getElementById('activeTurnBanner').style.display = 'none';
+        document.getElementById('previewNavBtns').style.display = 'none';
         document.getElementById('activeNavBtns').style.display = 'none';
+
         document.getElementById('bottomEtaMain').innerText = d.navStatus;
         document.getElementById('bottomEtaSub').innerText = d.hasGps ? ('GPS Lock (' + d.acc + 'm) • ESP32: ' + d.ble) : ('Waiting for GPS • ESP32: ' + d.ble);
         if (startMarker) { startMarker.remove(); startMarker = null; }
