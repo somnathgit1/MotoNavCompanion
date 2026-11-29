@@ -368,7 +368,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     val mod = man.optString("modifier", "straight")
                     val stepDist = st.optDouble("distance", 0.0)
                     val road = st.optString("name", "").ifEmpty { toLabel }
-                    parsedSteps.add(NavStep(loc.getDouble(1), loc.getDouble(0), "$type$mod", road, mod, stepDist))
+                    parsedSteps.add(NavStep(loc.getDouble(1), loc.getDouble(0), "$type $mod", road, mod, stepDist))
 
                     stepsUiArr.put(JSONObject().apply {
                         put("dir", mod.replaceFirstChar { it.uppercase() })
@@ -393,7 +393,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
             routeSummaryTitle = "$fromLabel → $toLabel"
             navStatusText = "$mins min ($kmStr km)"
-            speakText("Route ready to $toLabel,$kmStr kilometers")
+            speakText("Route ready to $toLabel, $kmStr kilometers")
             updateBuiltInRouteProgress()
         } catch (e: Exception) {
             navStatusText = "Parse error"
@@ -435,10 +435,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         if (nextStep != null) {
             if (distToTurn <= 250.0 && !nextStep.spokenAt250m) {
                 nextStep.spokenAt250m = true
-                speakText("In ${distToTurn.roundToInt()} meters, ${nextStep.modifier} onto${nextStep.roadName}")
+                speakText("In ${distToTurn.roundToInt()} meters, ${nextStep.modifier} onto ${nextStep.roadName}")
             } else if (distToTurn <= 60.0 && !nextStep.spokenAt60m) {
                 nextStep.spokenAt60m = true
-                speakText("Turn ${nextStep.modifier} onto${nextStep.roadName}")
+                speakText("Turn ${nextStep.modifier} onto ${nextStep.roadName}")
             }
         }
 
@@ -470,78 +470,87 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     private fun streamExactRouteAndSurroundingRoads(startRouteIdx: Int) {
-        if (isFetchingRoads) return
-        isFetchingRoads = true
         val anchorLat = liveLat
         val anchorLon = liveLon
+        val mPerLat = 111320.0
+        val mPerLon = 111320.0 * cos(Math.toRadians(anchorLat))
 
+        // 1. Build exact violet route array ("r") immediately from OSRM polyline in RAM
+        val routeArr = JSONArray()
+        routeArr.put(1)
+        routeArr.put(0)
+        routeArr.put(0)
+        var accumDist = 0.0
+        var prevPt = Pair(anchorLat, anchorLon)
+
+        for (i in startRouteIdx until routeCoords.size) {
+            val pt = routeCoords[i]
+            accumDist += haversineMeters(prevPt.first, prevPt.second, pt.first, pt.second)
+            prevPt = pt
+            routeArr.put(((pt.second - anchorLon) * mPerLon).roundToInt())
+            routeArr.put(((pt.first - anchorLat) * mPerLat).roundToInt())
+            if (accumDist > 260.0 || routeArr.length() >= 25) break
+        }
+
+        lastGeoStreamLat = anchorLat
+        lastGeoStreamLon = anchorLon
+
+        // Send exact violet route to watch immediately (zero network delay)
+        sendJson(JSONObject().apply {
+            put("type", "geo")
+            put("lat", String.format(Locale.US, "%.6f", anchorLat).toDouble())
+            put("lon", String.format(Locale.US, "%.6f", anchorLon).toDouble())
+            put("w", JSONArray())
+            put("r", routeArr)
+        })
+
+        // 2. Fetch surrounding main & side roads in background and send full packet
+        if (isFetchingRoads) return
+        isFetchingRoads = true
         netExecutor.execute {
             try {
-                val mPerLat = 111320.0
-                val mPerLon = 111320.0 * cos(Math.toRadians(anchorLat))
+                val waysArr = JSONArray()
+                val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
+                val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.2")
+                    connectTimeout = 4500
+                    readTimeout = 4500
+                }
+                val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
+                for (i in 0 until elements.length()) {
+                    if (waysArr.length() >= 6) break
+                    val el = elements.getJSONObject(i)
+                    if (el.optString("type") != "way") continue
+                    val geom = el.optJSONArray("geometry") ?: continue
+                    if (geom.length() < 2) continue
 
-                val routeArr = JSONArray()
-                routeArr.put(1)
-                var accumDist = 0.0
-                var prevPt = Pair(anchorLat, anchorLon)
-                routeArr.put(0)
-                routeArr.put(0)
-
-                for (i in startRouteIdx until routeCoords.size) {
-                    val pt = routeCoords[i]
-                    accumDist += haversineMeters(prevPt.first, prevPt.second, pt.first, pt.second)
-                    prevPt = pt
-                    routeArr.put(((pt.second - anchorLon) * mPerLon).roundToInt())
-                    routeArr.put(((pt.first - anchorLat) * mPerLat).roundToInt())
-                    if (accumDist > 260.0 || routeArr.length() >= 25) break
+                    val hw = el.optJSONObject("tags")?.optString("highway") ?: ""
+                    val isMajor = if (hw.contains("primary") || hw.contains("trunk") || hw.contains("motorway") || hw.contains("secondary")) 1 else 0
+                    val pts = JSONArray()
+                    pts.put(isMajor)
+                    val step = max(1, geom.length() / 4)
+                    var idx = 0
+                    while (idx < geom.length()) {
+                        val gpt = geom.getJSONObject(idx)
+                        pts.put(((gpt.getDouble("lon") - anchorLon) * mPerLon).roundToInt())
+                        pts.put(((gpt.getDouble("lat") - anchorLat) * mPerLat).roundToInt())
+                        idx += step
+                    }
+                    waysArr.put(pts)
                 }
 
-                val waysArr = JSONArray()
-                try {
-                    val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
-                    val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                    }
-                    val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
-                    for (i in 0 until elements.length()) {
-                        if (waysArr.length() >= 7) break
-                        val el = elements.getJSONObject(i)
-                        if (el.optString("type") != "way") continue
-                        val geom = el.optJSONArray("geometry") ?: continue
-                        if (geom.length() < 2) continue
-
-                        val hw = el.optJSONObject("tags")?.optString("highway") ?: ""
-                        val isMajor = if (hw.contains("primary") || hw.contains("trunk") || hw.contains("motorway") || hw.contains("secondary")) 1 else 0
-                        val pts = JSONArray()
-                        pts.put(isMajor)
-                        val step = max(1, geom.length() / 4)
-                        var idx = 0
-                        while (idx < geom.length()) {
-                            val gpt = geom.getJSONObject(idx)
-                            pts.put(((gpt.getDouble("lon") - anchorLon) * mPerLon).roundToInt())
-                            pts.put(((gpt.getDouble("lat") - anchorLat) * mPerLat).roundToInt())
-                            idx += step
-                        }
-                        waysArr.put(pts)
-                    }
-                } catch (_: Exception) {}
-
-                lastGeoStreamLat = anchorLat
-                lastGeoStreamLon = anchorLon
-
-                val geoPacket = JSONObject().apply {
+                val fullGeo = JSONObject().apply {
                     put("type", "geo")
                     put("lat", String.format(Locale.US, "%.6f", anchorLat).toDouble())
                     put("lon", String.format(Locale.US, "%.6f", anchorLon).toDouble())
                     put("w", waysArr)
                     put("r", routeArr)
                 }
-                while (geoPacket.toString().length > 420 && waysArr.length() > 1) {
+                while (fullGeo.toString().length > 410 && waysArr.length() > 1) {
                     waysArr.remove(waysArr.length() - 1)
                 }
-                sendJson(geoPacket)
+                sendJson(fullGeo)
             } catch (_: Exception) {
             } finally {
                 isFetchingRoads = false
@@ -642,8 +651,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            isWriting = false
-            flushWriteQueue()
+            // Handled by 65 ms paced timer in flushWriteQueue()
         }
     }
 
@@ -665,14 +673,22 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             if (isWriting || writeQueue.isEmpty()) return
             val next = writeQueue.poll() ?: return
             isWriting = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (gatt.writeCharacteristic(rx, next, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) != BluetoothStatusCodes.SUCCESS) isWriting = false
+            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(rx, next, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 rx.value = next
                 rx.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 @Suppress("DEPRECATION")
-                if (!gatt.writeCharacteristic(rx)) isWriting = false
+                gatt.writeCharacteristic(rx)
+            }
+            if (!ok) {
+                isWriting = false
+            } else {
+                handler.postDelayed({
+                    isWriting = false
+                    flushWriteQueue()
+                }, 65L)
             }
         }
     }
