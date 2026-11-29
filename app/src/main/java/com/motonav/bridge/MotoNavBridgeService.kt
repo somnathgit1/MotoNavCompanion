@@ -342,6 +342,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val route0 = osrmJson.getJSONArray("routes").getJSONObject(0)
             totalDurationSec = route0.optDouble("duration", 0.0)
+            totalRouteMeters = route0.optDouble("distance", 1.0).coerceAtLeast(1.0)
             val totalDistM = route0.optDouble("distance", 0.0)
 
             val coordsJson = route0.getJSONObject("geometry").getJSONArray("coordinates")
@@ -442,8 +443,15 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             }
         }
 
+        val remMeters = haversineMeters(liveLat, liveLon, destLat, destLon)
+        val progressPct = (((totalRouteMeters - remMeters) / totalRouteMeters) * 100.0).roundToInt().coerceIn(0, 100)
+
+        val curLoc = Location("").apply { latitude = liveLat; longitude = liveLon }
+        val dstLoc = Location("").apply { latitude = destLat; longitude = destLon }
+        val destBearing = ((curLoc.bearingTo(dstLoc) + 360f) % 360f).toInt()
+
         val distFormatted = if (distToTurn >= 1000.0) String.format(Locale.US, "%.1f km", distToTurn / 1000.0) else "${distToTurn.roundToInt()} m"
-        val remKm = String.format(Locale.US, "%.1f", haversineMeters(liveLat, liveLon, destLat, destLon) / 1000.0)
+        val remKm = String.format(Locale.US, "%.1f", remMeters / 1000.0)
         val etaMins = max(1, (totalDurationSec / 60.0).roundToInt())
         val roadTitle = (nextStep?.roadName ?: destLabel).take(26)
 
@@ -461,6 +469,8 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             put("lat", String.format(Locale.US, "%.6f", liveLat).toDouble())
             put("lon", String.format(Locale.US, "%.6f", liveLon).toDouble())
             put("bearing", liveBearing.toInt())
+            put("destBearing", destBearing)
+            put("progress", progressPct)
         })
 
         val movedSinceGeo = haversineMeters(liveLat, liveLon, lastGeoStreamLat, lastGeoStreamLon)
