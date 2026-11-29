@@ -82,6 +82,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private var routeCoords = mutableListOf<Pair<Double, Double>>()
     private var routeSteps = mutableListOf<NavStep>()
     private var totalDurationSec = 0.0
+    private var totalRouteMeters = 1.0
 
     private var lastGeoStreamLat = 0.0
     private var lastGeoStreamLon = 0.0
@@ -292,7 +293,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private fun geocodePlace(query: String): Triple<Double, Double, String>? {
         val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + URLEncoder.encode(query, "UTF-8"))
         val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-            setRequestProperty("User-Agent", "MotoNavCompanion/2.2 (Android)")
+            setRequestProperty("User-Agent", "MotoNavCompanion/2.3 (Android)")
             connectTimeout = 7000
             readTimeout = 7000
         }
@@ -316,7 +317,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         for (endpoint in urlsToTry) {
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.2 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.3 (Android)")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
@@ -342,8 +343,8 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val route0 = osrmJson.getJSONArray("routes").getJSONObject(0)
             totalDurationSec = route0.optDouble("duration", 0.0)
-            totalRouteMeters = route0.optDouble("distance", 1.0).coerceAtLeast(1.0)
-            val totalDistM = route0.optDouble("distance", 0.0)
+            val totalDistM = route0.optDouble("distance", 1.0)
+            totalRouteMeters = max(1.0, totalDistM)
 
             val coordsJson = route0.getJSONObject("geometry").getJSONArray("coordinates")
             val parsedCoords = mutableListOf<Pair<Double, Double>>()
@@ -444,7 +445,8 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
 
         val remMeters = haversineMeters(liveLat, liveLon, destLat, destLon)
-        val progressPct = (((totalRouteMeters - remMeters) / totalRouteMeters) * 100.0).roundToInt().coerceIn(0, 100)
+        val rawPct = (((totalRouteMeters - remMeters) / totalRouteMeters) * 100.0).roundToInt()
+        val progressPct = max(0, min(100, rawPct))
 
         val curLoc = Location("").apply { latitude = liveLat; longitude = liveLon }
         val dstLoc = Location("").apply { latitude = destLat; longitude = destLon }
@@ -485,7 +487,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         val mPerLat = 111320.0
         val mPerLon = 111320.0 * cos(Math.toRadians(anchorLat))
 
-        // 1. Build exact violet route array ("r") immediately from OSRM polyline in RAM
         val routeArr = JSONArray()
         routeArr.put(1)
         routeArr.put(0)
@@ -505,7 +506,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         lastGeoStreamLat = anchorLat
         lastGeoStreamLon = anchorLon
 
-        // Send exact violet route to watch immediately (zero network delay)
         sendJson(JSONObject().apply {
             put("type", "geo")
             put("lat", String.format(Locale.US, "%.6f", anchorLat).toDouble())
@@ -514,7 +514,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             put("r", routeArr)
         })
 
-        // 2. Fetch surrounding main & side roads in background and send full packet
         if (isFetchingRoads) return
         isFetchingRoads = true
         netExecutor.execute {
@@ -523,7 +522,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.2")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.3")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
@@ -661,7 +660,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            // Handled by 65 ms paced timer in flushWriteQueue()
         }
     }
 
