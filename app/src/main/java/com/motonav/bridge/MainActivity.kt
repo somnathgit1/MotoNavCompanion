@@ -290,11 +290,7 @@ class MainActivity : AppCompatActivity() {
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script>
-    const layers = [
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', { maxZoom: 19 }),
-      L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }),
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 19 })
-    ];
+
     let layerIdx = 0, autoFollow = true, lastPolyStr = "";
 
     const map = L.map('map', { zoomControl: false, attributionControl: false }).setView([22.5726, 88.3639], 16);

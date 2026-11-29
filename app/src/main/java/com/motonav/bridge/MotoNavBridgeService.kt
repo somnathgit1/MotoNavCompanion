@@ -265,20 +265,43 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
     }
 
-    private fun fetchOsrmRoute(tLat: Double, tLon: Double, label: String) {
+private fun fetchOsrmRoute(tLat: Double, tLon: Double, label: String) {
+        val urlsToTry = listOf(
+            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$liveLon,$liveLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson",
+            "https://router.project-osrm.org/route/v1/driving/$liveLon,$liveLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson"
+        )
+
+        var osrmJson: JSONObject? = null
+        var lastErr = "Server unreachable"
+
+        for (endpoint in urlsToTry) {
+            try {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.1 (Android)")
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode == 200) {
+                    val parsed = JSONObject(conn.inputStream.bufferedReader().readText())
+                    if (parsed.optJSONArray("routes")?.length() ?: 0 > 0) {
+                        osrmJson = parsed
+                        break
+                    }
+                } else {
+                    lastErr = "HTTP ${conn.responseCode}"
+                }
+            } catch (e: Exception) {
+                lastErr = e.javaClass.simpleName
+            }
+        }
+
+        if (osrmJson == null) {
+            navStatusText = "Route failed ($lastErr) - check internet"
+            return
+        }
+
         try {
-            val osrmUrl = URL("https://router.project-osrm.org/route/v1/driving/$liveLon,$liveLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson")
-            val osrmConn = (osrmUrl.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 7000
-                readTimeout = 7000
-            }
-            val osrmJson = JSONObject(osrmConn.inputStream.bufferedReader().readText())
-            val routes = osrmJson.optJSONArray("routes")
-            if (routes == null || routes.length() == 0) {
-                navStatusText = "No road route found"
-                return
-            }
-            val route0 = routes.getJSONObject(0)
+            val route0 = osrmJson.getJSONArray("routes").getJSONObject(0)
             totalDurationSec = route0.optDouble("duration", 0.0)
             val totalDistM = route0.optDouble("distance", 0.0)
 
@@ -323,7 +346,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             speakText("Route started to $label, $kmStr kilometers")
             updateBuiltInRouteProgress()
         } catch (e: Exception) {
-            navStatusText = "Route error: ${e.message?.take(22)}"
+            navStatusText = "Parse error: ${e.message?.take(20)}"
         }
     }
 
