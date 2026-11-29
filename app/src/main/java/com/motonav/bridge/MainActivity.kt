@@ -505,7 +505,7 @@ class MainActivity : AppCompatActivity() {
     </button>
   </div>
 
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+ <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script>
     function switchTab(pageId, navId) {
       document.querySelectorAll('.tab-page').forEach(p => p.classList.remove('active'));
@@ -515,16 +515,15 @@ class MainActivity : AppCompatActivity() {
       if (pageId === 'pageMap' && typeof map !== 'undefined') setTimeout(() => map.resize(), 100);
     }
 
-    // 3 MapLibre Raster Styles (Dark Navigation, Street, Satellite)
     const mapStyles = [
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
@@ -541,24 +540,29 @@ class MainActivity : AppCompatActivity() {
       container: 'map',
       style: mapStyles[0],
       center: [88.3639, 22.5726],
-      zoom: 16,
-      pitch: 55,
+      zoom: 15,
+      pitch: 45,
       bearing: 0
     });
 
-    function addRouteLayerToMap() {
+    function ensureRouteLayers() {
+      if (!map.isStyleLoaded()) return false;
       if (!map.getSource('routeSrc')) {
         map.addSource('routeSrc', {
           type: 'geojson',
           data: cachedRouteGeoJson || { type: 'Feature', geometry: { type: 'LineString', coordinates: [] } }
         });
+      }
+      if (!map.getLayer('routeCasing')) {
         map.addLayer({
           id: 'routeCasing',
           type: 'line',
           source: 'routeSrc',
           layout: { 'line-join': 'round', 'line-cap': 'round' },
-          paint: { 'line-color': '#1A73E8', 'line-width': 11 }
+          paint: { 'line-color': '#174EA6', 'line-width': 12 }
         });
+      }
+      if (!map.getLayer('routeCore')) {
         map.addLayer({
           id: 'routeCore',
           type: 'line',
@@ -567,11 +571,12 @@ class MainActivity : AppCompatActivity() {
           paint: { 'line-color': '#4285F4', 'line-width': 7 }
         });
       }
+      return true;
     }
 
-    map.on('style.load', addRouteLayerToMap);
+    map.on('load', ensureRouteLayers);
+    map.on('style.load', ensureRouteLayers);
 
-    // Google Blue Navigation Puck Marker
     const puckEl = document.createElement('div');
     puckEl.className = 'gmap-puck';
     puckEl.innerHTML = '<div class="gmap-puck-inner"><svg width="14" height="14" viewBox="0 0 24 24"><polygon points="12,2 21,21 12,17 3,21" fill="#FFFFFF"/></svg></div>';
@@ -579,7 +584,17 @@ class MainActivity : AppCompatActivity() {
       .setLngLat([88.3639, 22.5726])
       .addTo(map);
 
-    let destMarker = null;
+    let startMarker = null, destMarker = null;
+
+    function setDestPin(lat, lon) {
+      if (destMarker) destMarker.remove();
+      destMarker = new maplibregl.Marker({ color: '#EA4335' }).setLngLat([lon, lat]).addTo(map);
+    }
+
+    function setStartPin(lat, lon) {
+      if (startMarker) startMarker.remove();
+      startMarker = new maplibregl.Marker({ color: '#0F9D58' }).setLngLat([lon, lat]).addTo(map);
+    }
 
     map.on('dragstart', () => {
       autoFollow = false;
@@ -588,11 +603,17 @@ class MainActivity : AppCompatActivity() {
 
     map.on('click', (e) => {
       document.getElementById('sugBox').style.display = 'none';
-      if (destMarker) destMarker.remove();
-      destMarker = new maplibregl.Marker({ color: '#EA4335' }).setLngLat([e.lngLat.lng, e.lngLat.lat]).addTo(map);
+      setDestPin(e.lngLat.lat, e.lngLat.lng);
       document.getElementById('quickDestBox').value = e.lngLat.lat.toFixed(4) + ', ' + e.lngLat.lng.toFixed(4);
       document.getElementById('toBox').value = e.lngLat.lat.toFixed(4) + ', ' + e.lngLat.lng.toFixed(4);
       AndroidBridge.routeToPin(e.lngLat.lat, e.lngLat.lng);
+    });
+
+    document.getElementById('quickDestBox').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') startQuickSearch();
+    });
+    document.getElementById('toBox').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') startFromTo();
     });
 
     function toggleFromToCard(show) {
@@ -607,28 +628,28 @@ class MainActivity : AppCompatActivity() {
       const box = document.getElementById('sugBox');
       if (!q || q.length < 3) { box.style.display = 'none'; return; }
       searchTimer = setTimeout(() => {
-        fetch('https://photon.komoot.io/api/?limit=4&lat=' + currentLat + '&lon=' + currentLon + '&q=' + encodeURIComponent(q))
+        fetch('https://photon.komoot.io/api/?limit=5&lat=' + currentLat + '&lon=' + currentLon + '&q=' + encodeURIComponent(q))
           .then(r => r.json())
           .then(data => {
             if (!data.features || data.features.length === 0) { box.style.display = 'none'; return; }
-            box.innerHTML = data.features.map(f => {
+            box.innerHTML = data.features.map(function(f) {
               const name = f.properties.name || f.properties.street || 'Location';
-              const sub = [f.properties.city, f.properties.state].filter(Boolean).join(', ');
+              const sub = [f.properties.city, f.properties.state, f.properties.country].filter(Boolean).join(', ');
               const lat = f.geometry.coordinates[1];
               const lon = f.geometry.coordinates[0];
-              return '<div class="sug-item" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + name.replace(/'/g, '') + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div>';
+              const safeName = name.replace(/'/g, '');
+              return '<div class="sug-item" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div>';
             }).join('');
             box.style.display = 'flex';
           }).catch(() => {});
-      }, 350);
+      }, 300);
     }
 
     function selectSuggestion(lat, lon, name) {
       document.getElementById('sugBox').style.display = 'none';
       document.getElementById('quickDestBox').value = name;
       document.getElementById('toBox').value = name;
-      if (destMarker) destMarker.remove();
-      destMarker = new maplibregl.Marker({ color: '#EA4335' }).setLngLat([lon, lat]).addTo(map);
+      setDestPin(lat, lon);
       AndroidBridge.routeToPin(lat, lon);
     }
 
@@ -708,7 +729,9 @@ class MainActivity : AppCompatActivity() {
         document.getElementById('activeTurnBanner').style.display = 'none';
         document.getElementById('activeNavBtns').style.display = 'none';
         document.getElementById('bottomEtaMain').innerText = d.navStatus;
-        document.getElementById('bottomEtaSub').innerText = 'ESP32 HUD: ' + d.ble;
+        document.getElementById('bottomEtaSub').innerText = d.hasGps ? ('GPS Lock (' + d.acc + 'm) • ESP32: ' + d.ble) : ('Waiting for GPS • ESP32: ' + d.ble);
+        if (startMarker) { startMarker.remove(); startMarker = null; }
+        if (destMarker) { destMarker.remove(); destMarker = null; }
       }
 
       if (d.lat && d.lon) {
@@ -720,7 +743,7 @@ class MainActivity : AppCompatActivity() {
 
         if (!initialCentered && d.hasGps) {
           initialCentered = true;
-          map.jumpTo({ center: [currentLon, currentLat], zoom: 16.5, pitch: is3DTilt ? 58 : 0 });
+          map.jumpTo({ center: [currentLon, currentLat], zoom: 16, pitch: is3DTilt ? 45 : 0 });
         } else if (autoFollow) {
           map.easeTo({
             center: [currentLon, currentLat],
@@ -732,19 +755,34 @@ class MainActivity : AppCompatActivity() {
       }
 
       if (d.poly && d.poly !== lastPolyStr) {
-        lastPolyStr = d.poly;
         try {
           const latLonPts = JSON.parse(d.poly);
           if (latLonPts.length > 1) {
-            // MapLibre uses [lon, lat]
-            const lngLatCoords = latLonPts.map(p => [p[1], p[0]]);
+            const lngLatCoords = latLonPts.map(function(p) { return [p[1], p[0]]; });
             cachedRouteGeoJson = {
               type: 'Feature',
               geometry: { type: 'LineString', coordinates: lngLatCoords }
             };
-            if (map.getSource('routeSrc')) {
+            if (ensureRouteLayers()) {
               map.getSource('routeSrc').setData(cachedRouteGeoJson);
+              lastPolyStr = d.poly;
+
+              // Place Start & Destination pins and zoom to fit the full route
+              const firstPt = lngLatCoords[0];
+              const lastPt = lngLatCoords[lngLatCoords.length - 1];
+              setStartPin(firstPt[1], firstPt[0]);
+              setDestPin(lastPt[1], lastPt[0]);
+
+              autoFollow = false;
+              document.getElementById('followBtn').classList.remove('active');
+              const bounds = new maplibregl.LngLatBounds(firstPt, firstPt);
+              lngLatCoords.forEach(function(c) { bounds.extend(c); });
+              map.fitBounds(bounds, { padding: { top: 120, bottom: 130, left: 45, right: 45 }, pitch: 25, duration: 900 });
             }
+          } else if (latLonPts.length === 0 && map.getSource('routeSrc')) {
+            lastPolyStr = d.poly;
+            cachedRouteGeoJson = { type: 'Feature', geometry: { type: 'LineString', coordinates: [] } };
+            map.getSource('routeSrc').setData(cachedRouteGeoJson);
           }
         } catch (e) {}
       }
@@ -765,5 +803,5 @@ class MainActivity : AppCompatActivity() {
   </script>
 </body>
 </html>
-""".trimIndent()
+.trimIndent()
 }

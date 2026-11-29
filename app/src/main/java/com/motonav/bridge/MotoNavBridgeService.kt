@@ -291,18 +291,47 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     private fun geocodePlace(query: String): Triple<Double, Double, String>? {
-        val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + URLEncoder.encode(query, "UTF-8"))
-        val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-            setRequestProperty("User-Agent", "MotoNavCompanion/2.3 (Android)")
-            connectTimeout = 7000
-            readTimeout = 7000
-        }
-        if (conn.responseCode != 200) return null
-        val arr = JSONArray(conn.inputStream.bufferedReader().readText())
-        if (arr.length() == 0) return null
-        val obj = arr.getJSONObject(0)
-        val name = obj.optString("display_name", query).substringBefore(",")
-        return Triple(obj.getDouble("lat"), obj.getDouble("lon"), name)
+        val encoded = URLEncoder.encode(query, "UTF-8")
+
+        // 1. Try Photon (Komoot) geocoder biased near your live GPS location
+        try {
+            val photonUrl = URL("https://photon.komoot.io/api/?limit=1&lat=$liveLat&lon=$liveLon&q=$encoded")
+            val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
+                setRequestProperty("User-Agent", "MotoNavCompanion/2.5 (Android)")
+                connectTimeout = 6000
+                readTimeout = 6000
+            }
+            if (conn.responseCode == 200) {
+                val features = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("features")
+                if (features != null && features.length() > 0) {
+                    val feat = features.getJSONObject(0)
+                    val coords = feat.getJSONObject("geometry").getJSONArray("coordinates")
+                    val props = feat.optJSONObject("properties")
+                    val name = props?.optString("name", "")?.ifEmpty { props.optString("street", query) } ?: query
+                    return Triple(coords.getDouble(1), coords.getDouble(0), name)
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 2. Fallback to Nominatim OpenStreetMap geocoder
+        try {
+            val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=$encoded")
+            val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
+                setRequestProperty("User-Agent", "MotoNavCompanion/2.5 (Android)")
+                connectTimeout = 6000
+                readTimeout = 6000
+            }
+            if (conn.responseCode == 200) {
+                val arr = JSONArray(conn.inputStream.bufferedReader().readText())
+                if (arr.length() > 0) {
+                    val obj = arr.getJSONObject(0)
+                    val name = obj.optString("display_name", query).substringBefore(",")
+                    return Triple(obj.getDouble("lat"), obj.getDouble("lon"), name)
+                }
+            }
+        } catch (_: Exception) {}
+
+        return null
     }
 
     private fun fetchOsrmRoute(sLat: Double, sLon: Double, tLat: Double, tLon: Double, fromLabel: String, toLabel: String) {
