@@ -455,7 +455,7 @@ class MainActivity : AppCompatActivity() {
     map.on('click', (e) => {
       if (destMarker) map.removeLayer(destMarker);
       destMarker = L.marker([e.latlng.lat, e.latlng.lng]).addTo(map);
-      document.getElementById('toBox').value = `${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)}`;
+      document.getElementById('toBox').value = e.latlng.lat.toFixed(4) + ', ' + e.latlng.lng.toFixed(4);
       AndroidBridge.routeToPin(e.latlng.lat, e.latlng.lng);
     });
 
@@ -508,7 +508,7 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('statAlt').innerText = d.alt + ' m';
       document.getElementById('statGpsAcc').innerText = d.acc > 0 ? d.acc + ' m' : 'Searching';
       document.getElementById('statBatt').innerText = d.batt >= 0 ? d.batt + '%' : '--%';
-      document.getElementById('statCoords').innerText = d.hasGps ? `${d.lat.toFixed(3)},${d.lon.toFixed(3)}` : 'Waiting';
+      document.getElementById('statCoords').innerText = d.hasGps ? (d.lat.toFixed(3) + ',' + d.lon.toFixed(3)) : 'Waiting';
 
       document.getElementById('hudBleText').innerText = d.ble;
       document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
@@ -550,7 +550,7 @@ class MainActivity : AppCompatActivity() {
           const arr = JSON.parse(d.steps);
           const list = document.getElementById('stepsList');
           if (arr.length > 0) {
-            list.innerHTML = arr.map(s => `<div class="step-item"><span><b>${s.dir}</b> • ${s.road}</span><span style="color:#FFD600;font-weight:800;">${s.dist}</span></div>`).join('');
+            list.innerHTML = arr.map(function(s) { return '<div class="step-item"><span><b>' + s.dir + '</b> • ' + s.road + '</span><span style="color:#FFD600;font-weight:800;">' + s.dist + '</span></div>'; }).join('');
           }
         } catch (e) {}
       }
