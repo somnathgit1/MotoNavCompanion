@@ -157,7 +157,8 @@ class MainActivity : AppCompatActivity() {
                         put("poly", MotoNavBridgeService.activeRoutePolylineJson)
                         put("steps", MotoNavBridgeService.stepsListJson)
                     }
-                    webView.evaluateJavascript("window.updateTelemetry(${payload});", null)
+                    val jsCall = "window.updateTelemetry(" + payload.toString() + ");"
+                    webView.evaluateJavascript(jsCall, null)
                 }
                 handler.postDelayed(this, 900L)
             }
@@ -217,7 +218,6 @@ class MainActivity : AppCompatActivity() {
     #map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #1C212B; }
     .maplibregl-ctrl-attrib, .maplibregl-ctrl-logo { display: none !important; }
 
-    /* GOOGLE MAPS IDLE SEARCH PILL */
     .gmap-search-wrap {
       position: absolute; top: 14px; left: 12px; right: 12px; z-index: 12;
       display: flex; flex-direction: column; gap: 6px;
@@ -240,7 +240,6 @@ class MainActivity : AppCompatActivity() {
       width: 34px; height: 34px; font-size: 16px; font-weight: 900;
     }
 
-    /* EXPANDED FROM -> TO ROUTE PLANNER CARD */
     .from-to-card {
       display: none; flex-direction: column; gap: 7px;
       background: #202124; border: 1px solid #3C4043; border-radius: 20px;
@@ -254,7 +253,6 @@ class MainActivity : AppCompatActivity() {
       color: #FFF; font-size: 13px; padding: 8px 10px; outline: none;
     }
 
-    /* AUTOCOMPLETE DROPDOWN */
     .suggestions-box {
       display: none; flex-direction: column; background: #202124;
       border: 1px solid #3C4043; border-radius: 16px; overflow: hidden;
@@ -265,7 +263,6 @@ class MainActivity : AppCompatActivity() {
     }
     .sug-sub { font-size: 11px; color: #9AA0A6; margin-top: 2px; }
 
-    /* GOOGLE MAPS ACTIVE GREEN TURN BANNER */
     .gmap-nav-banner {
       display: none; position: absolute; top: 12px; left: 12px; right: 12px; z-index: 15;
       background: #0F9D58; border-radius: 18px; padding: 14px 16px;
@@ -277,7 +274,6 @@ class MainActivity : AppCompatActivity() {
     .nav-turn-dist { font-size: 24px; font-weight: 900; color: #FFFFFF; line-height: 1.05; }
     .nav-turn-road { font-size: 15px; font-weight: 700; color: #E8F5E9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 
-    /* RIGHT FLOATING ACTION BUTTONS */
     .gmap-fabs {
       position: absolute; right: 12px; top: 135px; z-index: 11;
       display: flex; flex-direction: column; gap: 10px;
@@ -290,7 +286,6 @@ class MainActivity : AppCompatActivity() {
     }
     .gmap-fab.active { color: #8AB4F8; border-color: #8AB4F8; }
 
-    /* SPEEDOMETER CIRCLE (BOTTOM LEFT LIKE GOOGLE MAPS) */
     .gmap-speed-circle {
       position: absolute; left: 14px; bottom: 86px; z-index: 11;
       width: 56px; height: 56px; border-radius: 50%;
@@ -301,7 +296,6 @@ class MainActivity : AppCompatActivity() {
     .spd-num { font-size: 19px; font-weight: 900; color: #FFF; line-height: 1; }
     .spd-lbl { font-size: 9px; font-weight: 700; color: #9AA0A6; }
 
-    /* GOOGLE MAPS BOTTOM ETA CARD */
     .gmap-bottom-card {
       position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 12;
       background: #202124; border: 1px solid #3C4043; border-radius: 20px;
@@ -319,7 +313,6 @@ class MainActivity : AppCompatActivity() {
       padding: 10px 14px; font-size: 13px; font-weight: 800; margin-right: 6px;
     }
 
-    /* TURN STEPS MODAL */
     .steps-drawer {
       position: absolute; inset: 12px; z-index: 25; background: #202124;
       border: 1px solid #3C4043; border-radius: 20px; padding: 16px;
@@ -329,7 +322,6 @@ class MainActivity : AppCompatActivity() {
     .steps-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
     .step-item { background: #303134; padding: 11px 12px; border-radius: 12px; display: flex; justify-content: space-between; font-size: 13px; }
 
-    /* TAB 2: STATISTICS */
     .pad-page { padding: 18px 16px; background: #11141A; }
     .page-title { font-size: 21px; font-weight: 900; color: #8AB4F8; margin-bottom: 14px; }
     .hero-speed {
@@ -343,7 +335,6 @@ class MainActivity : AppCompatActivity() {
     .sc-val { font-size: 20px; font-weight: 900; color: #FFFFFF; }
     .sc-lbl { font-size: 11px; color: #9AA0A6; font-weight: 700; margin-top: 3px; }
 
-    /* TAB 3: HUD & SETUP */
     .setup-card { background: #202124; border: 1px solid #3C4043; border-radius: 16px; padding: 14px; margin-bottom: 12px; }
     .full-btn {
       width: 100%; background: #202124; border: 1px solid #3C4043; color: #E8EAED;
@@ -352,7 +343,6 @@ class MainActivity : AppCompatActivity() {
     .full-btn.blue { background: #4285F4; border-color: #4285F4; color: #FFF; }
     .json-box { font-family: monospace; font-size: 11px; color: #8AB4F8; background: #11141A; padding: 10px; border-radius: 8px; word-break: break-all; margin-top: 8px; }
 
-    /* BOTTOM TAB BAR */
     .bottom-nav {
       position: fixed; bottom: 0; left: 0; right: 0; height: 58px; z-index: 30;
       background: #202124; border-top: 1px solid #3C4043; display: flex;
@@ -364,7 +354,6 @@ class MainActivity : AppCompatActivity() {
     .nav-item.active { color: #8AB4F8; }
     .nav-icon { font-size: 18px; }
 
-    /* GOOGLE BLUE NAVIGATION ARROW MARKER */
     .gmap-puck {
       width: 34px; height: 34px; border-radius: 50%;
       background: rgba(66, 133, 244, 0.25); display: flex; align-items: center; justify-content: center;
@@ -378,17 +367,15 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
 
-  <!-- TAB 1: GOOGLE MAPS REPLICA NAVIGATION -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
-    <!-- IDLE SEARCH & FROM->TO PLANNER -->
     <div class="gmap-search-wrap" id="idleSearchWrap">
       <div class="gmap-pill" id="quickSearchPill">
         <span style="font-size:16px;">🔍</span>
         <input id="quickDestBox" type="text" placeholder="Search here or tap map..." oninput="onTypeSearch(this.value)" />
         <button class="gmap-go-btn" onclick="startQuickSearch()">GO</button>
-        <button class="gmap-directions-toggle" onclick="toggleFromToCard(true)" title="From & To">↱</button>
+        <button class="gmap-directions-toggle" onclick="toggleFromToCard(true)" title="From and To">↱</button>
       </div>
 
       <div class="from-to-card" id="fromToCard">
@@ -407,7 +394,6 @@ class MainActivity : AppCompatActivity() {
       <div class="suggestions-box" id="sugBox"></div>
     </div>
 
-    <!-- ACTIVE GOOGLE MAPS GREEN TURN BANNER -->
     <div class="gmap-nav-banner" id="activeTurnBanner">
       <div class="nav-turn-icon" id="bannerArrow">
         <svg viewBox="0 0 24 24"><path d="M12 2L4.5 9.5l1.42 1.42L11 5.84V22h2V5.84l5.08 5.08 1.42-1.42z"/></svg>
@@ -418,7 +404,6 @@ class MainActivity : AppCompatActivity() {
       </div>
     </div>
 
-    <!-- RIGHT FLOATING CONTROLS (LAYER, COMPASS/3D TILT, RE-CENTER, VOICE) -->
     <div class="gmap-fabs">
       <button class="gmap-fab" onclick="cycleMapStyle()" title="Map Layers">🗺️</button>
       <button class="gmap-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Navigation Tilt">🧭</button>
@@ -426,13 +411,11 @@ class MainActivity : AppCompatActivity() {
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
     </div>
 
-    <!-- SPEEDOMETER PILL -->
     <div class="gmap-speed-circle">
       <div class="spd-num" id="mapSpd">0</div>
       <div class="spd-lbl">km/h</div>
     </div>
 
-    <!-- BOTTOM ETA & ROUTE STATUS CARD -->
     <div class="gmap-bottom-card">
       <div>
         <div class="eta-main" id="bottomEtaMain">Ready to Ride</div>
@@ -444,7 +427,6 @@ class MainActivity : AppCompatActivity() {
       </div>
     </div>
 
-    <!-- STEP-BY-STEP DIRECTIONS DRAWER -->
     <div class="steps-drawer" id="stepsDrawer">
       <div class="steps-header">
         <h3 style="color:#8AB4F8;">Turn-by-Turn Steps</h3>
@@ -456,7 +438,6 @@ class MainActivity : AppCompatActivity() {
     </div>
   </div>
 
-  <!-- TAB 2: RIDE STATISTICS -->
   <div id="pageStats" class="tab-page pad-page">
     <div class="page-title">Ride Statistics</div>
     <div class="hero-speed">
@@ -476,7 +457,6 @@ class MainActivity : AppCompatActivity() {
     <button class="full-btn" onclick="AndroidBridge.resetTrip()" style="text-align:center; color:#F28B82;">Reset Trip Odometer</button>
   </div>
 
-  <!-- TAB 3: ESP32 HUD BRIDGE -->
   <div id="pageHud" class="tab-page pad-page">
     <div class="page-title">ESP32-S Round HUD Bridge</div>
     <div class="setup-card">
@@ -492,7 +472,6 @@ class MainActivity : AppCompatActivity() {
     <button class="full-btn" onclick="AndroidBridge.testNotif()">5. Test WhatsApp Notification Popup</button>
   </div>
 
-  <!-- BOTTOM NAVIGATION TABS -->
   <div class="bottom-nav">
     <button class="nav-item active" id="navMap" onclick="switchTab('pageMap', 'navMap')">
       <span class="nav-icon">🗺️</span><span>Explore / Nav</span>
@@ -505,14 +484,14 @@ class MainActivity : AppCompatActivity() {
     </button>
   </div>
 
- <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script>
     function switchTab(pageId, navId) {
-      document.querySelectorAll('.tab-page').forEach(p => p.classList.remove('active'));
-      document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+      document.querySelectorAll('.tab-page').forEach(function(p) { p.classList.remove('active'); });
+      document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.remove('active'); });
       document.getElementById(pageId).classList.add('active');
       document.getElementById(navId).classList.add('active');
-      if (pageId === 'pageMap' && typeof map !== 'undefined') setTimeout(() => map.resize(), 100);
+      if (pageId === 'pageMap' && typeof map !== 'undefined') setTimeout(function() { map.resize(); }, 100);
     }
 
     const mapStyles = [
@@ -596,12 +575,12 @@ class MainActivity : AppCompatActivity() {
       startMarker = new maplibregl.Marker({ color: '#0F9D58' }).setLngLat([lon, lat]).addTo(map);
     }
 
-    map.on('dragstart', () => {
+    map.on('dragstart', function() {
       autoFollow = false;
       document.getElementById('followBtn').classList.remove('active');
     });
 
-    map.on('click', (e) => {
+    map.on('click', function(e) {
       document.getElementById('sugBox').style.display = 'none';
       setDestPin(e.lngLat.lat, e.lngLat.lng);
       document.getElementById('quickDestBox').value = e.lngLat.lat.toFixed(4) + ', ' + e.lngLat.lng.toFixed(4);
@@ -627,10 +606,10 @@ class MainActivity : AppCompatActivity() {
       clearTimeout(searchTimer);
       const box = document.getElementById('sugBox');
       if (!q || q.length < 3) { box.style.display = 'none'; return; }
-      searchTimer = setTimeout(() => {
+      searchTimer = setTimeout(function() {
         fetch('https://photon.komoot.io/api/?limit=5&lat=' + currentLat + '&lon=' + currentLon + '&q=' + encodeURIComponent(q))
-          .then(r => r.json())
-          .then(data => {
+          .then(function(r) { return r.json(); })
+          .then(function(data) {
             if (!data.features || data.features.length === 0) { box.style.display = 'none'; return; }
             box.innerHTML = data.features.map(function(f) {
               const name = f.properties.name || f.properties.street || 'Location';
@@ -641,7 +620,7 @@ class MainActivity : AppCompatActivity() {
               return '<div class="sug-item" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div>';
             }).join('');
             box.style.display = 'flex';
-          }).catch(() => {});
+          }).catch(function() {});
       }, 300);
     }
 
@@ -767,7 +746,6 @@ class MainActivity : AppCompatActivity() {
               map.getSource('routeSrc').setData(cachedRouteGeoJson);
               lastPolyStr = d.poly;
 
-              // Place Start & Destination pins and zoom to fit the full route
               const firstPt = lngLatCoords[0];
               const lastPt = lngLatCoords[lngLatCoords.length - 1];
               setStartPin(firstPt[1], firstPt[0]);
@@ -803,5 +781,5 @@ class MainActivity : AppCompatActivity() {
   </script>
 </body>
 </html>
-.trimIndent()
+""".trimIndent()
 }
