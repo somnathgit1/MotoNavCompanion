@@ -1,6 +1,5 @@
 package com.motonav.bridge
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,7 +8,6 @@ import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.*
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.*
 import android.media.AudioManager
@@ -23,9 +21,8 @@ import android.speech.tts.TextToSpeech
 import android.telecom.TelecomManager
 import android.telephony.SmsManager
 import android.telephony.TelephonyManager
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -232,16 +229,11 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 nm.createNotificationChannel(channel)
             }
             val notif = buildForegroundNotification()
-            var fgTypes = 0
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                val hasBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-                } else true
-                if (hasLoc) fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                if (hasBt) fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                startForeground(FG_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            } else {
+                startForeground(FG_NOTIF_ID, notif)
             }
-            ServiceCompat.startForeground(this, FG_NOTIF_ID, notif, fgTypes)
         } catch (_: Exception) {}
     }
 
