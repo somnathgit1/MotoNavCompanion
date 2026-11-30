@@ -88,6 +88,9 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private var totalDurationSec = 0.0
     private var totalRouteMeters = 1.0
 
+    private var isRerouting = false
+    private var lastRerouteTimestampMs = 0L
+
     private var lastGeoStreamLat = 0.0
     private var lastGeoStreamLon = 0.0
     private var isFetchingRoads = false
@@ -168,6 +171,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         isRouteActive = true
         lastGeoStreamLat = 0.0
         lastGeoStreamLon = 0.0
+        lastRerouteTimestampMs = SystemClock.elapsedRealtime()
         speakText("Navigation started to $destLabel")
         updateBuiltInRouteProgress()
     }
@@ -175,6 +179,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     fun stopBuiltInNavigation() {
         isRouteActive = false
         isRoutePreview = false
+        isRerouting = false
         routeCoords.clear()
         routeSteps.clear()
         activeRoutePolylineJson = "[]"
@@ -264,7 +269,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     fun routeToCoordinates(targetLat: Double, targetLon: Double, label: String) {
         navStatusText = "Calculating route..."
         netExecutor.execute {
-            computeRouteWithGoogleOrFallback(liveLat, liveLon, targetLat, targetLon, "My Location", label)
+            computeRouteWithGoogleOrFallback(liveLat, liveLon, targetLat, targetLon, "My Location", label, autoResumeActive = false)
         }
     }
 
@@ -298,9 +303,33 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     return@execute
                 }
 
-                computeRouteWithGoogleOrFallback(startLat, startLon, toPlace.first, toPlace.second, startName, toPlace.third)
+                computeRouteWithGoogleOrFallback(startLat, startLon, toPlace.first, toPlace.second, startName, toPlace.third, autoResumeActive = false)
             } catch (e: Exception) {
                 navStatusText = "Search error: ${e.message?.take(22)}"
+            }
+        }
+    }
+
+    private fun triggerAutoReroute() {
+        if (isRerouting || destLat == 0.0 || destLon == 0.0) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRerouteTimestampMs < 12000L) return
+
+        isRerouting = true
+        lastRerouteTimestampMs = now
+        nextTurnBanner = "Rerouting..."
+        navStatusText = "Recalculating route..."
+        speakText("Recalculating route")
+
+        val snapLat = liveLat
+        val snapLon = liveLon
+        val targetLabel = destLabel.ifEmpty { "Destination" }
+
+        netExecutor.execute {
+            try {
+                computeRouteWithGoogleOrFallback(snapLat, snapLon, destLat, destLon, "Current Location", targetLabel, autoResumeActive = true)
+            } finally {
+                isRerouting = false
             }
         }
     }
@@ -310,7 +339,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val photonUrl = URL("https://photon.komoot.io/api/?limit=1&lat=$liveLat&lon=$liveLon&q=$encoded")
             val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/2.6 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
                 connectTimeout = 6000
                 readTimeout = 6000
             }
@@ -329,7 +358,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=$encoded")
             val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/2.6 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
                 connectTimeout = 6000
                 readTimeout = 6000
             }
@@ -346,16 +375,32 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         return null
     }
 
-    private fun computeRouteWithGoogleOrFallback(sLat: Double, sLon: Double, tLat: Double, tLon: Double, fromLabel: String, toLabel: String) {
+    private fun computeRouteWithGoogleOrFallback(
+        sLat: Double,
+        sLon: Double,
+        tLat: Double,
+        tLon: Double,
+        fromLabel: String,
+        toLabel: String,
+        autoResumeActive: Boolean
+    ) {
         if (GOOGLE_ROUTES_API_KEY.startsWith("AIza")) {
-            if (fetchGoogleTwoWheelerRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel)) {
+            if (fetchGoogleTwoWheelerRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel, autoResumeActive)) {
                 return
             }
         }
-        fetchOsrmFallbackRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel)
+        fetchOsrmFallbackRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel, autoResumeActive)
     }
 
-    private fun fetchGoogleTwoWheelerRoute(sLat: Double, sLon: Double, tLat: Double, tLon: Double, fromLabel: String, toLabel: String): Boolean {
+    private fun fetchGoogleTwoWheelerRoute(
+        sLat: Double,
+        sLon: Double,
+        tLat: Double,
+        tLon: Double,
+        fromLabel: String,
+        toLabel: String,
+        autoResumeActive: Boolean
+    ): Boolean {
         try {
             val url = URL("https://routes.googleapis.com/directions/v2:computeRoutes")
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -424,8 +469,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             routeSteps = parsedSteps
             activeRoutePolylineJson = leafletPoly.toString()
             stepsListJson = stepsUiArr.toString()
-            isRouteActive = false
-            isRoutePreview = true
             lastGeoStreamLat = 0.0
             lastGeoStreamLon = 0.0
 
@@ -433,7 +476,17 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
             routeSummaryTitle = "$fromLabel → $toLabel"
             etaSummary = "$mins min • $kmStr km"
-            navStatusText = "Google Bike • $etaSummary"
+
+            if (autoResumeActive) {
+                isRoutePreview = false
+                isRouteActive = true
+                lastRerouteTimestampMs = SystemClock.elapsedRealtime()
+                updateBuiltInRouteProgress()
+            } else {
+                isRouteActive = false
+                isRoutePreview = true
+                navStatusText = "Google Bike • $etaSummary"
+            }
             return true
         } catch (_: Exception) {
             return false
@@ -473,7 +526,15 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         return poly
     }
 
-    private fun fetchOsrmFallbackRoute(sLat: Double, sLon: Double, tLat: Double, tLon: Double, fromLabel: String, toLabel: String) {
+    private fun fetchOsrmFallbackRoute(
+        sLat: Double,
+        sLon: Double,
+        tLat: Double,
+        tLon: Double,
+        fromLabel: String,
+        toLabel: String,
+        autoResumeActive: Boolean
+    ) {
         val urlsToTry = listOf(
             "https://routing.openstreetmap.de/routed-car/route/v1/driving/$sLon,$sLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson",
             "https://router.project-osrm.org/route/v1/driving/$sLon,$sLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson"
@@ -485,7 +546,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         for (endpoint in urlsToTry) {
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.6 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
@@ -555,8 +616,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             routeSteps = parsedSteps
             activeRoutePolylineJson = leafletPoly.toString()
             stepsListJson = stepsUiArr.toString()
-            isRouteActive = false
-            isRoutePreview = true
             lastGeoStreamLat = 0.0
             lastGeoStreamLon = 0.0
 
@@ -564,7 +623,17 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
             routeSummaryTitle = "$fromLabel → $toLabel"
             etaSummary = "$mins min • $kmStr km"
-            navStatusText = "Route Ready • $etaSummary"
+
+            if (autoResumeActive) {
+                isRoutePreview = false
+                isRouteActive = true
+                lastRerouteTimestampMs = SystemClock.elapsedRealtime()
+                updateBuiltInRouteProgress()
+            } else {
+                isRouteActive = false
+                isRoutePreview = true
+                navStatusText = "Route Ready • $etaSummary"
+            }
         } catch (_: Exception) {
             navStatusText = "Parse error"
         }
@@ -591,6 +660,12 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             }
         }
 
+        // Off-route detection: if >35m away from the active polyline with valid GPS accuracy, recalculate automatically
+        if (hasRealGps && minDist > 35.0 && (liveAccuracyMeters in 1..40)) {
+            triggerAutoReroute()
+            return
+        }
+
         var nextStep: NavStep? = null
         var distToTurn = 0.0
         for (st in routeSteps) {
@@ -605,7 +680,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         if (nextStep != null) {
             if (distToTurn <= 250.0 && !nextStep.spokenAt250m) {
                 nextStep.spokenAt250m = true
-                speakText("In ${distToTurn.roundToInt()} meters,${nextStep.roadName}")
+                speakText("In ${distToTurn.roundToInt()} meters, ${nextStep.roadName}")
             } else if (distToTurn <= 60.0 && !nextStep.spokenAt60m) {
                 nextStep.spokenAt60m = true
                 speakText(nextStep.roadName)
@@ -690,7 +765,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.6")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/2.7")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
