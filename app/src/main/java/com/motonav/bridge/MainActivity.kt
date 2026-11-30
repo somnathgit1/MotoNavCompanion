@@ -2,8 +2,10 @@ package com.motonav.bridge
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -15,9 +17,13 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -26,17 +32,44 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var pageLoaded = false
 
+    private val gpxPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val content = contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
+                if (content.isNotBlank()) {
+                    MotoNavBridgeService.instance?.importGpxTrack(content)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     inner class MotoBridgeJS {
         @JavascriptInterface
         fun planRoute(fromText: String, toText: String) {
-            startService(Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
             MotoNavBridgeService.instance?.planFromToRoute(fromText, toText)
         }
 
         @JavascriptInterface
-        fun routeToPin(lat: Double, lon: Double) {
-            startService(Intent(this@MainActivity, MotoNavBridgeService::class.java))
-            MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, "Dropped Pin")
+        fun routeToPin(lat: Double, lon: Double, label: String) {
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label)
+        }
+
+        @JavascriptInterface
+        fun addStop(lat: Double, lon: Double, label: String) {
+            MotoNavBridgeService.instance?.addWaypointAndRoute(lat, lon, label)
+        }
+
+        @JavascriptInterface
+        fun skipStop() {
+            MotoNavBridgeService.instance?.skipNextWaypoint()
+        }
+
+        @JavascriptInterface
+        fun findFuel() {
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            MotoNavBridgeService.instance?.findNearestPetrolPump()
         }
 
         @JavascriptInterface
@@ -46,7 +79,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun stopNav() {
-            MotoNavBridgeService.instance?.stopBuiltInNavigation()
+            MotoNavBridgeService.instance?.stopBuiltInNavigation(true)
         }
 
         @JavascriptInterface
@@ -61,6 +94,81 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun savePlace(slot: String, lat: Double, lon: Double, label: String) {
+            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+            val obj = JSONObject().apply {
+                put("lat", lat)
+                put("lon", lon)
+                put("label", label)
+            }
+            sp.edit().putString("place_$slot", obj.toString()).apply()
+        }
+
+        @JavascriptInterface
+        fun getSavedPlaces(): String {
+            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+            val res = JSONObject()
+            for (slot in listOf("Home", "Work", "Garage")) {
+                val raw = sp.getString("place_$slot", "") ?: ""
+                if (raw.isNotEmpty()) res.put(slot, JSONObject(raw))
+            }
+            return res.toString()
+        }
+
+        @JavascriptInterface
+        fun saveSettings(limit: Int, nightMode: Int) {
+            MotoNavBridgeService.instance?.saveSettings(limit, nightMode)
+        }
+
+        @JavascriptInterface
+        fun getRideHistory(): String {
+            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+            return sp.getString("rideHistory", "[]") ?: "[]"
+        }
+
+        @JavascriptInterface
+        fun exportGpx(rideId: Long) {
+            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = JSONArray(sp.getString("rideHistory", "[]"))
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                if (item.optLong("id") == rideId) {
+                    val gpx = item.optString("gpx", "")
+                    val title = item.optString("title", "MotoNav Ride")
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/gpx+xml"
+                        putExtra(Intent.EXTRA_SUBJECT, "$title.gpx")
+                        putExtra(Intent.EXTRA_TEXT, gpx)
+                    }
+                    startActivity(Intent.createChooser(share, "Export GPX Track"))
+                    break
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun importGpx() {
+            runOnUiThread { gpxPickerLauncher.launch("*/*") }
+        }
+
+        @JavascriptInterface
+        fun shareSosWhatsApp() {
+            val lat = MotoNavBridgeService.liveLat
+            val lon = MotoNavBridgeService.liveLon
+            val msg = "SOS / Live Bike Location from MotoNav: https://maps.google.com/?q=$lat,$lon"
+            val url = "https://api.whatsapp.com/send?text=" + URLEncoder.encode(msg, "UTF-8")
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: Exception) {
+                val fallback = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, msg)
+                }
+                startActivity(Intent.createChooser(fallback, "Share Live Location"))
+            }
+        }
+
+        @JavascriptInterface
         fun grantPermissions() {
             runOnUiThread { requestAllPermissions() }
         }
@@ -72,27 +180,8 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun reconnectBle() {
-            startService(Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
             MotoNavBridgeService.instance?.startBleScan()
-        }
-
-        @JavascriptInterface
-        fun testCall() {
-            MotoNavBridgeService.instance?.sendJson(JSONObject().apply {
-                put("type", "call")
-                put("ringing", true)
-                put("caller", "Rider Friend")
-            })
-        }
-
-        @JavascriptInterface
-        fun testNotif() {
-            MotoNavBridgeService.instance?.sendJson(JSONObject().apply {
-                put("type", "notification")
-                put("app", "WhatsApp")
-                put("title", "Riding Group")
-                put("text", "Meet at highway dhaba in 10 mins!")
-            })
         }
     }
 
@@ -126,7 +215,7 @@ class MainActivity : AppCompatActivity() {
         webView.loadDataWithBaseURL(null, buildCockpitHtml(), "text/html", "UTF-8", null)
 
         requestAllPermissions()
-        startService(Intent(this, MotoNavBridgeService::class.java))
+        ContextCompat.startForegroundService(this, Intent(this, MotoNavBridgeService::class.java))
         handleIncomingShareIntent(intent)
 
         handler.post(object : Runnable {
@@ -155,6 +244,10 @@ class MainActivity : AppCompatActivity() {
                         put("acc", MotoNavBridgeService.liveAccuracyMeters)
                         put("batt", MotoNavBridgeService.phoneBatteryPct)
                         put("speed", MotoNavBridgeService.liveSpeedKmh)
+                        put("speedLimit", MotoNavBridgeService.speedLimitKmh)
+                        put("night", MotoNavBridgeService.instance?.isNightActive() ?: true)
+                        put("nightMode", MotoNavBridgeService.nightModeOverride)
+                        put("media", MotoNavBridgeService.mediaTitle)
                         put("maxSpeed", MotoNavBridgeService.maxSpeedKmh)
                         put("avgSpeed", avgSpd)
                         put("tripKm", String.format(Locale.US, "%.2f", tripKm))
@@ -162,6 +255,7 @@ class MainActivity : AppCompatActivity() {
                         put("voice", MotoNavBridgeService.voiceEnabled)
                         put("poly", MotoNavBridgeService.activeRoutePolylineJson)
                         put("steps", MotoNavBridgeService.stepsListJson)
+                        put("waypoints", MotoNavBridgeService.waypointsListJson)
                     }
                     val jsCall = "window.updateTelemetry(" + payload.toString() + ");"
                     webView.evaluateJavascript(jsCall, null)
@@ -225,7 +319,7 @@ class MainActivity : AppCompatActivity() {
     .maplibregl-ctrl-attrib, .maplibregl-ctrl-logo { display: none !important; }
 
     .gmap-search-wrap {
-      position: absolute; top: 14px; left: 12px; right: 12px; z-index: 12;
+      position: absolute; top: 12px; left: 12px; right: 12px; z-index: 12;
       display: flex; flex-direction: column; gap: 6px;
     }
     .gmap-pill {
@@ -235,16 +329,28 @@ class MainActivity : AppCompatActivity() {
     }
     .gmap-pill input {
       flex: 1; background: transparent; border: none; outline: none;
-      color: #E8EAED; font-size: 15px; padding: 6px 2px;
+      color: #E8EAED; font-size: 14px; padding: 6px 2px;
     }
     .gmap-go-btn {
       background: #4285F4; color: #FFF; border: none; border-radius: 20px;
-      padding: 8px 15px; font-size: 13px; font-weight: 800;
+      padding: 8px 14px; font-size: 12px; font-weight: 800;
     }
     .gmap-directions-toggle {
       background: #303134; color: #8AB4F8; border: none; border-radius: 50%;
-      width: 34px; height: 34px; font-size: 16px; font-weight: 900;
+      width: 32px; height: 32px; font-size: 15px; font-weight: 900;
     }
+
+    /* QUICK SAVED PLACES + FUEL + SOS CHIPS */
+    .quick-chips-row {
+      display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+    }
+    .quick-chips-row::-webkit-scrollbar { display: none; }
+    .q-chip {
+      background: #202124; border: 1px solid #3C4043; color: #E8EAED;
+      border-radius: 99px; padding: 6px 11px; font-size: 11px; font-weight: 800;
+      white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+    }
+    .q-chip.sos { background: #4A1515; border-color: #EA4335; color: #F28B82; }
 
     .from-to-card {
       display: none; flex-direction: column; gap: 7px;
@@ -265,62 +371,72 @@ class MainActivity : AppCompatActivity() {
       box-shadow: 0 8px 24px rgba(0,0,0,0.75);
     }
     .sug-item {
-      padding: 11px 14px; border-bottom: 1px solid #303134; font-size: 13px; color: #E8EAED;
+      padding: 10px 14px; border-bottom: 1px solid #303134; font-size: 13px; color: #E8EAED;
+      display: flex; justify-content: space-between; align-items: center;
     }
     .sug-sub { font-size: 11px; color: #9AA0A6; margin-top: 2px; }
+    .sug-stop-btn {
+      background: #303134; color: #81C995; border: 1px solid #81C995; border-radius: 8px;
+      padding: 4px 8px; font-size: 10px; font-weight: 800;
+    }
 
     .gmap-nav-banner {
       display: none; position: absolute; top: 12px; left: 12px; right: 12px; z-index: 15;
-      background: #0F9D58; border-radius: 18px; padding: 14px 16px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.65); align-items: center; gap: 14px;
+      background: #0F9D58; border-radius: 18px; padding: 12px 15px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.65); align-items: center; gap: 12px;
     }
-    .nav-turn-icon { width: 42px; height: 42px; flex-shrink: 0; }
-    .nav-turn-icon svg { width: 42px; height: 42px; fill: #FFFFFF; }
+    .nav-turn-icon { width: 38px; height: 38px; flex-shrink: 0; }
+    .nav-turn-icon svg { width: 38px; height: 38px; fill: #FFFFFF; }
     .nav-turn-info { flex: 1; overflow: hidden; }
-    .nav-turn-dist { font-size: 24px; font-weight: 900; color: #FFFFFF; line-height: 1.05; }
-    .nav-turn-road { font-size: 15px; font-weight: 700; color: #E8F5E9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .nav-turn-dist { font-size: 22px; font-weight: 900; color: #FFFFFF; line-height: 1.05; }
+    .nav-turn-road { font-size: 14px; font-weight: 700; color: #E8F5E9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+    .btn-skip-wp {
+      background: rgba(0,0,0,0.28); color: #FFF; border: 1px solid rgba(255,255,255,0.4);
+      border-radius: 12px; padding: 6px 10px; font-size: 11px; font-weight: 800;
+    }
 
     .gmap-fabs {
-      position: absolute; right: 12px; top: 135px; z-index: 11;
-      display: flex; flex-direction: column; gap: 10px;
+      position: absolute; right: 12px; top: 145px; z-index: 11;
+      display: flex; flex-direction: column; gap: 9px;
     }
     .gmap-fab {
-      width: 46px; height: 46px; border-radius: 50%;
+      width: 44px; height: 44px; border-radius: 50%;
       background: #202124; border: 1px solid #3C4043; color: #E8EAED;
-      font-size: 18px; display: flex; align-items: center; justify-content: center;
+      font-size: 17px; display: flex; align-items: center; justify-content: center;
       box-shadow: 0 4px 14px rgba(0,0,0,0.55);
     }
     .gmap-fab.active { color: #8AB4F8; border-color: #8AB4F8; }
 
     .gmap-speed-circle {
       position: absolute; left: 14px; bottom: 86px; z-index: 11;
-      width: 56px; height: 56px; border-radius: 50%;
-      background: #202124; border: 3px solid #E8EAED;
+      width: 58px; height: 58px; border-radius: 50%;
+      background: #202124; border: 3.5px solid #E8EAED;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       box-shadow: 0 4px 14px rgba(0,0,0,0.65);
     }
+    .gmap-speed-circle.overspeed { border-color: #EA4335; background: #4A1515; }
     .spd-num { font-size: 19px; font-weight: 900; color: #FFF; line-height: 1; }
     .spd-lbl { font-size: 9px; font-weight: 700; color: #9AA0A6; }
 
     .gmap-bottom-card {
       position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 12;
       background: #202124; border: 1px solid #3C4043; border-radius: 20px;
-      padding: 12px 16px; display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 14px; display: flex; align-items: center; justify-content: space-between;
       box-shadow: 0 -4px 20px rgba(0,0,0,0.65);
     }
-    .eta-main { font-size: 19px; font-weight: 900; color: #81C995; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .eta-sub { font-size: 12px; color: #9AA0A6; font-weight: 600; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .eta-main { font-size: 18px; font-weight: 900; color: #81C995; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .eta-sub { font-size: 11px; color: #9AA0A6; font-weight: 600; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .btn-start-nav {
       background: #0F9D58; color: #FFF; border: none; border-radius: 99px;
-      padding: 10px 18px; font-size: 13px; font-weight: 900; margin-right: 6px;
+      padding: 10px 16px; font-size: 13px; font-weight: 900; margin-right: 6px;
     }
     .btn-exit-nav {
       background: #EA4335; color: #FFF; border: none; border-radius: 99px;
-      padding: 10px 16px; font-size: 13px; font-weight: 900;
+      padding: 10px 14px; font-size: 13px; font-weight: 900;
     }
     .btn-steps-nav {
       background: #303134; color: #8AB4F8; border: none; border-radius: 99px;
-      padding: 10px 14px; font-size: 13px; font-weight: 800; margin-right: 6px;
+      padding: 10px 12px; font-size: 12px; font-weight: 800; margin-right: 6px;
     }
 
     .steps-drawer {
@@ -332,26 +448,35 @@ class MainActivity : AppCompatActivity() {
     .steps-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
     .step-item { background: #303134; padding: 11px 12px; border-radius: 12px; display: flex; justify-content: space-between; font-size: 13px; }
 
-    .pad-page { padding: 18px 16px; background: #11141A; }
-    .page-title { font-size: 21px; font-weight: 900; color: #8AB4F8; margin-bottom: 14px; }
+    .pad-page { padding: 16px; background: #11141A; }
+    .page-title { font-size: 20px; font-weight: 900; color: #8AB4F8; margin-bottom: 12px; }
     .hero-speed {
-      background: #202124; border: 1px solid #3C4043; border-radius: 22px;
-      padding: 20px; text-align: center; margin-bottom: 14px;
+      background: #202124; border: 1px solid #3C4043; border-radius: 20px;
+      padding: 16px; text-align: center; margin-bottom: 12px;
     }
-    .hero-num { font-size: 56px; font-weight: 900; color: #81C995; line-height: 1; }
-    .hero-lbl { font-size: 12px; font-weight: 800; color: #9AA0A6; margin-top: 4px; }
-    .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 16px; }
-    .stat-card { background: #202124; border: 1px solid #3C4043; border-radius: 14px; padding: 14px 12px; }
-    .sc-val { font-size: 20px; font-weight: 900; color: #FFFFFF; }
-    .sc-lbl { font-size: 11px; color: #9AA0A6; font-weight: 700; margin-top: 3px; }
+    .hero-num { font-size: 52px; font-weight: 900; color: #81C995; line-height: 1; }
+    .hero-lbl { font-size: 11px; font-weight: 800; color: #9AA0A6; margin-top: 4px; }
+    .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+    .stat-card { background: #202124; border: 1px solid #3C4043; border-radius: 14px; padding: 12px; }
+    .sc-val { font-size: 18px; font-weight: 900; color: #FFFFFF; }
+    .sc-lbl { font-size: 10px; color: #9AA0A6; font-weight: 700; margin-top: 2px; }
 
-    .setup-card { background: #202124; border: 1px solid #3C4043; border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+    .ride-card {
+      background: #202124; border: 1px solid #3C4043; border-radius: 14px; padding: 12px;
+      margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;
+    }
+    .gpx-btn {
+      background: #303134; color: #8AB4F8; border: 1px solid #8AB4F8; border-radius: 8px;
+      padding: 6px 10px; font-size: 11px; font-weight: 800;
+    }
+
+    .setup-card { background: #202124; border: 1px solid #3C4043; border-radius: 16px; padding: 14px; margin-bottom: 10px; }
     .full-btn {
       width: 100%; background: #202124; border: 1px solid #3C4043; color: #E8EAED;
-      padding: 13px; border-radius: 12px; font-size: 14px; font-weight: 800; margin-bottom: 10px; text-align: left;
+      padding: 12px; border-radius: 12px; font-size: 13px; font-weight: 800; margin-bottom: 8px; text-align: left;
     }
     .full-btn.blue { background: #4285F4; border-color: #4285F4; color: #FFF; }
-    .json-box { font-family: monospace; font-size: 11px; color: #8AB4F8; background: #11141A; padding: 10px; border-radius: 8px; word-break: break-all; margin-top: 8px; }
+    .json-box { font-family: monospace; font-size: 10px; color: #8AB4F8; background: #11141A; padding: 8px; border-radius: 8px; word-break: break-all; margin-top: 6px; }
 
     .bottom-nav {
       position: fixed; bottom: 0; left: 0; right: 0; height: 58px; z-index: 30;
@@ -377,13 +502,14 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
 
+  <!-- TAB 1: GOOGLE MAPS REPLICA + SAVED PLACES + WAYPOINTS -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
     <div class="gmap-search-wrap" id="idleSearchWrap">
       <div class="gmap-pill" id="quickSearchPill">
-        <span style="font-size:16px;">🔍</span>
-        <input id="quickDestBox" type="text" placeholder="Search here or tap map..." oninput="onTypeSearch(this.value)" />
+        <span style="font-size:15px;">🔍</span>
+        <input id="quickDestBox" type="text" placeholder="Search place or tap map..." oninput="onTypeSearch(this.value)" />
         <button class="gmap-go-btn" onclick="startQuickSearch()">GO</button>
         <button class="gmap-directions-toggle" onclick="toggleFromToCard(true)" title="From and To">↱</button>
       </div>
@@ -391,14 +517,23 @@ class MainActivity : AppCompatActivity() {
       <div class="from-to-card" id="fromToCard">
         <div class="ft-row">
           <div class="ft-dot-a"></div>
-          <input id="fromBox" type="text" value="My Location" placeholder="Choose start location" />
+          <input id="fromBox" type="text" value="My Location" placeholder="Start location" />
           <button class="gmap-directions-toggle" onclick="toggleFromToCard(false)">✕</button>
         </div>
         <div class="ft-row">
           <div class="ft-dot-b"></div>
-          <input id="toBox" type="text" placeholder="Choose destination" oninput="onTypeSearch(this.value)" />
+          <input id="toBox" type="text" placeholder="Destination" oninput="onTypeSearch(this.value)" />
           <button class="gmap-go-btn" onclick="startFromTo()">FIND</button>
         </div>
+      </div>
+
+      <div class="quick-chips-row">
+        <button class="q-chip" onclick="useSavedPlace('Home')">🏠 Home</button>
+        <button class="q-chip" onclick="useSavedPlace('Work')">💼 Work</button>
+        <button class="q-chip" onclick="useSavedPlace('Garage')">🔧 Garage</button>
+        <button class="q-chip" onclick="AndroidBridge.findFuel()">⛽ Fuel</button>
+        <button class="q-chip" onclick="AndroidBridge.importGpx()">📂 GPX</button>
+        <button class="q-chip sos" onclick="AndroidBridge.shareSosWhatsApp()">🆘 SOS</button>
       </div>
 
       <div class="suggestions-box" id="sugBox"></div>
@@ -412,16 +547,17 @@ class MainActivity : AppCompatActivity() {
         <div class="nav-turn-dist" id="bannerDist">200 m</div>
         <div class="nav-turn-road" id="bannerRoad">Following Route</div>
       </div>
+      <button class="btn-skip-wp" id="skipWpBtn" style="display:none;" onclick="AndroidBridge.skipStop()">Skip Stop</button>
     </div>
 
     <div class="gmap-fabs">
       <button class="gmap-fab" onclick="cycleMapStyle()" title="Map Layers">🗺️</button>
-      <button class="gmap-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Navigation Tilt">🧭</button>
+      <button class="gmap-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Tilt">🧭</button>
       <button class="gmap-fab active" id="followBtn" onclick="recenterCamera()" title="Re-center">🎯</button>
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
     </div>
 
-    <div class="gmap-speed-circle">
+    <div class="gmap-speed-circle" id="speedCircle">
       <div class="spd-num" id="mapSpd">0</div>
       <div class="spd-lbl">km/h</div>
     </div>
@@ -452,8 +588,9 @@ class MainActivity : AppCompatActivity() {
     </div>
   </div>
 
+  <!-- TAB 2: RIDE STATISTICS + GPX HISTORY -->
   <div id="pageStats" class="tab-page pad-page">
-    <div class="page-title">Ride Statistics</div>
+    <div class="page-title">Ride Telemetry & GPX Log</div>
     <div class="hero-speed">
       <div class="hero-num" id="statBigSpd">0</div>
       <div class="hero-lbl">CURRENT SPEED (KM/H)</div>
@@ -465,25 +602,43 @@ class MainActivity : AppCompatActivity() {
       <div class="stat-card"><div class="sc-val" id="statAvgSpd">0 km/h</div><div class="sc-lbl">AVG SPEED</div></div>
       <div class="stat-card"><div class="sc-val" id="statAlt">0 m</div><div class="sc-lbl">ALTITUDE</div></div>
       <div class="stat-card"><div class="sc-val" id="statGpsAcc">-- m</div><div class="sc-lbl">GPS ACCURACY</div></div>
-      <div class="stat-card"><div class="sc-val" id="statBatt">--%</div><div class="sc-lbl">BATTERY</div></div>
-      <div class="stat-card"><div class="sc-val" id="statCoords">--</div><div class="sc-lbl">COORDINATES</div></div>
     </div>
-    <button class="full-btn" onclick="AndroidBridge.resetTrip()" style="text-align:center; color:#F28B82;">Reset Trip Odometer</button>
+    <button class="full-btn" onclick="AndroidBridge.resetTrip()" style="text-align:center; color:#F28B82;">Reset Live Odometer</button>
+
+    <div class="page-title" style="margin-top:14px; font-size:16px;">Completed Rides (GPX Export)</div>
+    <div id="rideHistoryList"><div style="color:#9AA0A6; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
+  <!-- TAB 3: ROUND HUD, SPEED LIMIT & THEME SETTINGS -->
   <div id="pageHud" class="tab-page pad-page">
-    <div class="page-title">ESP32-S Round HUD Bridge</div>
+    <div class="page-title">ESP32 Round HUD & Riding Settings</div>
     <div class="setup-card">
-      <div style="font-size:13px; color:#9AA0A6;">Bluetooth Link Status</div>
-      <div style="font-size:18px; font-weight:900; color:#81C995; margin-top:4px;" id="hudBleText">Scanning...</div>
+      <div style="font-size:12px; color:#9AA0A6;">Bluetooth Link & Active Media</div>
+      <div style="font-size:17px; font-weight:900; color:#81C995; margin-top:3px;" id="hudBleText">Scanning...</div>
+      <div style="font-size:12px; color:#FFD600; margin-top:4px;" id="hudMediaText">Media: None</div>
       <div class="json-box" id="hudLastJson">Last Packet: None</div>
+    </div>
+
+    <div class="setup-card">
+      <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Speed Alert & Day/Night Theme</div>
+      <div style="display:flex; gap:6px; margin-bottom:8px;">
+        <button class="q-chip" onclick="setSpeedLimit(60)">Limit 60</button>
+        <button class="q-chip" onclick="setSpeedLimit(80)">Limit 80</button>
+        <button class="q-chip" onclick="setSpeedLimit(100)">Limit 100</button>
+        <span style="font-size:12px; color:#8AB4F8; align-self:center; margin-left:4px;" id="curLimitLbl">80 km/h</span>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button class="q-chip" onclick="setThemeMode(0)">Auto Sunset</button>
+        <button class="q-chip" onclick="setThemeMode(1)">Day</button>
+        <button class="q-chip" onclick="setThemeMode(2)">Night</button>
+        <span style="font-size:12px; color:#81C995; align-self:center; margin-left:4px;" id="curThemeLbl">Auto</span>
+      </div>
     </div>
 
     <button class="full-btn blue" onclick="AndroidBridge.reconnectBle()">1. Connect / Reconnect to MotoNav-Bridge</button>
     <button class="full-btn" onclick="AndroidBridge.grantPermissions()">2. Grant GPS, Bluetooth & Call Permissions</button>
-    <button class="full-btn" onclick="AndroidBridge.openNotificationAccess()">3. Enable WhatsApp & SMS Notification Access</button>
-    <button class="full-btn" onclick="AndroidBridge.testCall()">4. Test Incoming Call Popup</button>
-    <button class="full-btn" onclick="AndroidBridge.testNotif()">5. Test WhatsApp Notification Popup</button>
+    <button class="full-btn" onclick="AndroidBridge.openNotificationAccess()">3. Enable WhatsApp & Media Notification Access</button>
+    <button class="full-btn" onclick="AndroidBridge.shareSosWhatsApp()">4. Share Live GPS Location via WhatsApp</button>
   </div>
 
   <div class="bottom-nav">
@@ -491,7 +646,7 @@ class MainActivity : AppCompatActivity() {
       <span class="nav-icon">🗺️</span><span>Explore / Nav</span>
     </button>
     <button class="nav-item" id="navStats" onclick="switchTab('pageStats', 'navStats')">
-      <span class="nav-icon">📊</span><span>Trip Stats</span>
+      <span class="nav-icon">📊</span><span>Trips & GPX</span>
     </button>
     <button class="nav-item" id="navHud" onclick="switchTab('pageHud', 'navHud')">
       <span class="nav-icon">🏍️</span><span>Round HUD</span>
@@ -500,12 +655,53 @@ class MainActivity : AppCompatActivity() {
 
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script>
+    let curSpeedLimit = 80, curNightMode = 0, lastNightState = null;
+
     function switchTab(pageId, navId) {
       document.querySelectorAll('.tab-page').forEach(function(p) { p.classList.remove('active'); });
       document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.remove('active'); });
       document.getElementById(pageId).classList.add('active');
       document.getElementById(navId).classList.add('active');
       if (pageId === 'pageMap' && typeof map !== 'undefined') setTimeout(function() { map.resize(); }, 100);
+      if (pageId === 'pageStats') renderRideHistory();
+    }
+
+    function setSpeedLimit(lim) {
+      curSpeedLimit = lim;
+      document.getElementById('curLimitLbl').innerText = lim + ' km/h';
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode);
+    }
+
+    function setThemeMode(mode) {
+      curNightMode = mode;
+      const names = ['Auto', 'Day', 'Night'];
+      document.getElementById('curThemeLbl').innerText = names[mode];
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode);
+    }
+
+    function useSavedPlace(slot) {
+      const saved = JSON.parse(AndroidBridge.getSavedPlaces() || '{}');
+      if (saved[slot]) {
+        const p = saved[slot];
+        setDestPin(p.lat, p.lon);
+        AndroidBridge.routeToPin(p.lat, p.lon, slot + ': ' + p.label);
+      } else {
+        // Save current GPS location to this slot if not set yet
+        AndroidBridge.savePlace(slot, currentLat, currentLon, 'Saved ' + slot);
+        alert('Saved current GPS location as ' + slot + '! Tap ' + slot + ' again anytime to route here.');
+      }
+    }
+
+    function renderRideHistory() {
+      const arr = JSON.parse(AndroidBridge.getRideHistory() || '[]');
+      const box = document.getElementById('rideHistoryList');
+      if (arr.length === 0) {
+        box.innerHTML = '<div style="color:#9AA0A6; font-size:12px;">No recorded rides yet. Complete a ride to save GPX.</div>';
+        return;
+      }
+      box.innerHTML = arr.map(function(r) {
+        return '<div class="ride-card"><div><b>' + r.title + '</b><div style="font-size:11px;color:#9AA0A6;">' + r.date + ' • ' + r.km + ' km • ' + r.mins + ' min</div></div><button class="gpx-btn" onclick="AndroidBridge.exportGpx(' + r.id + ')">GPX</button></div>';
+      }).join('');
     }
 
     const mapStyles = [
@@ -598,8 +794,7 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('sugBox').style.display = 'none';
       setDestPin(e.lngLat.lat, e.lngLat.lng);
       document.getElementById('quickDestBox').value = e.lngLat.lat.toFixed(4) + ', ' + e.lngLat.lng.toFixed(4);
-      document.getElementById('toBox').value = e.lngLat.lat.toFixed(4) + ', ' + e.lngLat.lng.toFixed(4);
-      AndroidBridge.routeToPin(e.lngLat.lat, e.lngLat.lng);
+      AndroidBridge.routeToPin(e.lngLat.lat, e.lngLat.lng, 'Dropped Pin');
     });
 
     document.getElementById('quickDestBox').addEventListener('keydown', function(e) {
@@ -627,11 +822,11 @@ class MainActivity : AppCompatActivity() {
             if (!data.features || data.features.length === 0) { box.style.display = 'none'; return; }
             box.innerHTML = data.features.map(function(f) {
               const name = f.properties.name || f.properties.street || 'Location';
-              const sub = [f.properties.city, f.properties.state, f.properties.country].filter(Boolean).join(', ');
+              const sub = [f.properties.city, f.properties.state].filter(Boolean).join(', ');
               const lat = f.geometry.coordinates[1];
               const lon = f.geometry.coordinates[0];
               const safeName = name.replace(/'/g, '');
-              return '<div class="sug-item" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div>';
+              return '<div class="sug-item"><div style="flex:1;" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div><button class="sug-stop-btn" onclick="addStopSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')">+ Stop</button></div>';
             }).join('');
             box.style.display = 'flex';
           }).catch(function() {});
@@ -641,9 +836,13 @@ class MainActivity : AppCompatActivity() {
     function selectSuggestion(lat, lon, name) {
       document.getElementById('sugBox').style.display = 'none';
       document.getElementById('quickDestBox').value = name;
-      document.getElementById('toBox').value = name;
       setDestPin(lat, lon);
-      AndroidBridge.routeToPin(lat, lon);
+      AndroidBridge.routeToPin(lat, lon, name);
+    }
+
+    function addStopSuggestion(lat, lon, name) {
+      document.getElementById('sugBox').style.display = 'none';
+      AndroidBridge.addStop(lat, lon, name);
     }
 
     function startQuickSearch() {
@@ -701,11 +900,22 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('statAvgSpd').innerText = d.avgSpeed + ' km/h';
       document.getElementById('statAlt').innerText = d.alt + ' m';
       document.getElementById('statGpsAcc').innerText = d.acc > 0 ? d.acc + ' m' : 'Searching';
-      document.getElementById('statBatt').innerText = d.batt >= 0 ? d.batt + '%' : '--%';
-      document.getElementById('statCoords').innerText = d.hasGps ? (d.lat.toFixed(3) + ',' + d.lon.toFixed(3)) : 'Waiting';
+
+      const spdCircle = document.getElementById('speedCircle');
+      spdCircle.classList.toggle('overspeed', d.speed > d.speedLimit);
 
       document.getElementById('hudBleText').innerText = d.ble;
+      document.getElementById('hudMediaText').innerText = d.media ? ('Playing: ' + d.media) : 'Media: None';
       document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
+
+      if (lastNightState !== d.night && styleIdx !== 2) {
+        lastNightState = d.night;
+        styleIdx = d.night ? 1 : 0;
+        map.setStyle(mapStyles[styleIdx]);
+      }
+
+      const wps = JSON.parse(d.waypoints || '[]');
+      document.getElementById('skipWpBtn').style.display = wps.length > 1 ? 'block' : 'none';
 
       if (d.active && !wasNavActive) {
         recenterCamera();
@@ -785,7 +995,7 @@ class MainActivity : AppCompatActivity() {
               document.getElementById('followBtn').classList.remove('active');
               const bounds = new maplibregl.LngLatBounds(firstPt, firstPt);
               lngLatCoords.forEach(function(c) { bounds.extend(c); });
-              map.fitBounds(bounds, { padding: { top: 120, bottom: 130, left: 45, right: 45 }, pitch: 25, duration: 900 });
+              map.fitBounds(bounds, { padding: { top: 130, bottom: 130, left: 45, right: 45 }, pitch: 25, duration: 900 });
             }
           } else if (latLonPts.length === 0 && map.getSource('routeSrc')) {
             lastPolyStr = d.poly;

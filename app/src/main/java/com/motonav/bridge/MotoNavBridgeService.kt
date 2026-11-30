@@ -1,11 +1,19 @@
 package com.motonav.bridge
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.*
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.location.*
+import android.media.AudioManager
+import android.media.session.MediaSessionManager
 import android.net.Uri
 import android.os.*
 import android.provider.ContactsContract
@@ -14,6 +22,10 @@ import android.service.notification.StatusBarNotification
 import android.speech.tts.TextToSpeech
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
+import android.view.KeyEvent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -28,8 +40,10 @@ import kotlin.math.*
 class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
     companion object {
-        // Optional: Paste your Google Routes API key here for TWO_WHEELER routing, or leave as-is for free OSRM routing
         const val GOOGLE_ROUTES_API_KEY = "PASTE_YOUR_AIzaSy_KEY_HERE"
+        const val FG_CHANNEL_ID = "motonav_live_ride"
+        const val FG_NOTIF_ID = 7001
+        const val PREFS_NAME = "motonav_prefs_v3"
 
         val SERVICE_UUID: UUID = UUID.fromString("7b6a0001-7a5d-4f2a-9b1d-2f4a6c8e0001")
         val RX_UUID: UUID      = UUID.fromString("7b6a0002-7a5d-4f2a-9b1d-2f4a6c8e0001")
@@ -53,15 +67,23 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         var phoneBatteryPct: Int = -1
         var hasRealGps: Boolean = false
 
+        var speedLimitKmh: Int = 80
+        var nightModeOverride: Int = 0 // 0=Auto(18:30-06:00), 1=Force Day, 2=Force Night
+        var mediaTitle: String = ""
+        var mediaArtist: String = ""
+
         var voiceEnabled: Boolean = true
         var isRouteActive: Boolean = false
         var isRoutePreview: Boolean = false
         var activeRoutePolylineJson: String = "[]"
         var stepsListJson: String = "[]"
+        var waypointsListJson: String = "[]"
         var nextTurnBanner: String = ""
         var etaSummary: String = ""
         var routeSummaryTitle: String = ""
     }
+
+    data class Waypoint(val lat: Double, val lon: Double, val label: String)
 
     data class NavStep(
         val lat: Double,
@@ -80,17 +102,16 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private var prevLat = 0.0
     private var prevLon = 0.0
 
-    private var destLat = 0.0
-    private var destLon = 0.0
-    private var destLabel = ""
+    private val waypoints = mutableListOf<Waypoint>()
     private var routeCoords = mutableListOf<Pair<Double, Double>>()
     private var routeSteps = mutableListOf<NavStep>()
+    private val recordedTrack = mutableListOf<Triple<Double, Double, Long>>()
+    private var rideStartTimeMs = 0L
     private var totalDurationSec = 0.0
     private var totalRouteMeters = 1.0
 
     private var isRerouting = false
     private var lastRerouteTimestampMs = 0L
-
     private var lastGeoStreamLat = 0.0
     private var lastGeoStreamLon = 0.0
     private var isFetchingRoads = false
@@ -98,6 +119,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val writeQueue: Queue<ByteArray> = LinkedList()
@@ -133,6 +155,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        loadPrefs()
+        ensureForegroundNotification()
+        acquireRideWakeLock()
+
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale.UK
@@ -145,12 +171,105 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         startHeartbeatLoop()
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForegroundNotification()
+        startGpsTracking()
+        startBleScan()
+        return START_STICKY
+    }
+
     override fun onDestroy() {
         instance = null
         try { unregisterReceiver(callReceiver) } catch (_: Exception) {}
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         tts?.shutdown()
         bluetoothGatt?.close()
         super.onDestroy()
+    }
+
+    private fun loadPrefs() {
+        val sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        speedLimitKmh = sp.getInt("speedLimit", 80)
+        nightModeOverride = sp.getInt("nightMode", 0)
+    }
+
+    fun saveSettings(limit: Int, nightMode: Int) {
+        speedLimitKmh = limit
+        nightModeOverride = nightMode
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt("speedLimit", limit)
+            .putInt("nightMode", nightMode)
+            .apply()
+    }
+
+    fun isNightActive(): Boolean {
+        if (nightModeOverride == 1) return false
+        if (nightModeOverride == 2) return true
+        val cal = Calendar.getInstance()
+        val mins = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        return mins >= (18 * 60 + 30) || mins < (6 * 60)
+    }
+
+    private fun acquireRideWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MotoNav::RideBridgeWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun ensureForegroundNotification() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(FG_CHANNEL_ID, "MotoNav Live Ride Bridge", NotificationManager.IMPORTANCE_LOW).apply {
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val notif = buildForegroundNotification()
+            var fgTypes = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                val hasBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                } else true
+                if (hasLoc) fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                if (hasBt) fgTypes = fgTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            ServiceCompat.startForeground(this, FG_NOTIF_ID, notif, fgTypes)
+        } catch (_: Exception) {}
+    }
+
+    private fun buildForegroundNotification(): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE else PendingIntent.FLAG_UPDATE_CURRENT
+        val contentPending = PendingIntent.getActivity(this, 0, openAppIntent, pendingFlags)
+
+        val title = if (isRouteActive && nextTurnBanner.isNotBlank()) nextTurnBanner else "MotoNav HUD • $statusText"
+        val body = if (isRouteActive && etaSummary.isNotBlank()) "$etaSummary • ESP32: $statusText" else "GPS, Media & Bluetooth HUD active"
+
+        return NotificationCompat.Builder(this, FG_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setContentIntent(contentPending)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    private fun refreshForegroundNotification() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(FG_NOTIF_ID, buildForegroundNotification())
+        } catch (_: Exception) {}
     }
 
     fun speakText(msg: String) {
@@ -163,6 +282,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         tripDistanceMeters = 0.0
         maxSpeedKmh = 0
         movingTimeSeconds = 0L
+        recordedTrack.clear()
     }
 
     fun startActiveNavigation() {
@@ -172,40 +292,232 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         lastGeoStreamLat = 0.0
         lastGeoStreamLon = 0.0
         lastRerouteTimestampMs = SystemClock.elapsedRealtime()
-        speakText("Navigation started to $destLabel")
+        rideStartTimeMs = System.currentTimeMillis()
+        recordedTrack.clear()
+        recordedTrack.add(Triple(liveLat, liveLon, rideStartTimeMs))
+        ensureForegroundNotification()
+        val destName = waypoints.lastOrNull()?.label ?: "Destination"
+        speakText("Navigation started to $destName")
         updateBuiltInRouteProgress()
     }
 
-    fun stopBuiltInNavigation() {
+    fun stopBuiltInNavigation(saveHistory: Boolean = true) {
+        if (isRouteActive && saveHistory && tripDistanceMeters > 50.0) {
+            saveCompletedRideRecord()
+        }
         isRouteActive = false
         isRoutePreview = false
         isRerouting = false
+        waypoints.clear()
         routeCoords.clear()
         routeSteps.clear()
         activeRoutePolylineJson = "[]"
         stepsListJson = "[]"
+        waypointsListJson = "[]"
         nextTurnBanner = ""
         etaSummary = ""
         routeSummaryTitle = ""
         navStatusText = "Ready — Search or Tap Map"
+        refreshForegroundNotification()
         sendJson(JSONObject().apply {
             put("type", "nav")
             put("active", false)
         })
     }
 
-    private fun handleRemoteCallAction(cmd: String) {
+    private fun saveCompletedRideRecord() {
         try {
-            val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+            val sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val arr = JSONArray(sp.getString("rideHistory", "[]"))
+            val dateStr = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date())
+            val km = String.format(Locale.US, "%.2f", tripDistanceMeters / 1000.0)
+            val mins = max(1L, movingTimeSeconds / 60L)
+            val avg = if (movingTimeSeconds > 10) ((tripDistanceMeters / 1000.0) / (movingTimeSeconds / 3600.0)).toInt() else 0
+
+            val gpxSb = StringBuilder()
+            gpxSb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?><gpx version=\"1.1\" creator=\"MotoNav\"><trk><name>")
+            gpxSb.append(routeSummaryTitle.ifEmpty { "MotoNav Ride" })
+            gpxSb.append("</name><trkseg>")
+            for (pt in recordedTrack) {
+                gpxSb.append("<trkpt lat=\"${pt.first}\" lon=\"${pt.second}\"></trkpt>")
+            }
+            gpxSb.append("</trkseg></trk></gpx>")
+
+            val rec = JSONObject().apply {
+                put("id", System.currentTimeMillis())
+                put("date", dateStr)
+                put("title", routeSummaryTitle.ifEmpty { "Free Ride" })
+                put("km", km)
+                put("mins", mins)
+                put("maxSpd", maxSpeedKmh)
+                put("avgSpd", avg)
+                put("gpx", gpxSb.toString())
+            }
+            val updated = JSONArray().apply { put(rec) }
+            for (i in 0 until min(19, arr.length())) {
+                updated.put(arr.getJSONObject(i))
+            }
+            sp.edit().putString("rideHistory", updated.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun importGpxTrack(gpxXml: String) {
+        try {
+            val regex = Regex("""lat=["']([0-9.\-]+)["']\s+lon=["']([0-9.\-]+)["']""")
+            val pts = mutableListOf<Pair<Double, Double>>()
+            for (m in regex.findAll(gpxXml)) {
+                val lat = m.groupValues[1].toDoubleOrNull() ?: continue
+                val lon = m.groupValues[2].toDoubleOrNull() ?: continue
+                pts.add(Pair(lat, lon))
+            }
+            if (pts.size < 2) {
+                navStatusText = "Invalid GPX file"
+                return
+            }
+            val leafletPoly = JSONArray()
+            var distSum = 0.0
+            for (i in pts.indices) {
+                leafletPoly.put(JSONArray().put(pts[i].first).put(pts[i].second))
+                if (i > 0) distSum += haversineMeters(pts[i - 1].first, pts[i - 1].second, pts[i].first, pts[i].second)
+            }
+            waypoints.clear()
+            waypoints.add(Waypoint(pts.last().first, pts.last().second, "GPX Destination"))
+            syncWaypointsJson()
+            routeCoords = pts
+            routeSteps.clear()
+            routeSteps.add(NavStep(pts.last().first, pts.last().second, "ARRIVED", "GPX Destination", "straight", distSum))
+            totalRouteMeters = max(1.0, distSum)
+            totalDurationSec = (distSum / 11.0)
+            activeRoutePolylineJson = leafletPoly.toString()
+            isRouteActive = false
+            isRoutePreview = true
+            val kmStr = String.format(Locale.US, "%.1f", distSum / 1000.0)
+            val mins = max(1, (totalDurationSec / 60.0).roundToInt())
+            routeSummaryTitle = "Imported GPX Track"
+            etaSummary = "$mins min • $kmStr km"
+            navStatusText = "GPX Ready • $etaSummary"
+        } catch (_: Exception) {
+            navStatusText = "GPX parse failed"
+        }
+    }
+
+    private fun syncWaypointsJson() {
+        val arr = JSONArray()
+        for (wp in waypoints) {
+            arr.put(JSONObject().apply {
+                put("lat", wp.lat)
+                put("lon", wp.lon)
+                put("label", wp.label)
+            })
+        }
+        waypointsListJson = arr.toString()
+    }
+
+    fun addWaypointAndRoute(lat: Double, lon: Double, label: String) {
+        if (waypoints.isEmpty()) {
+            routeToCoordinates(lat, lon, label)
+            return
+        }
+        // Insert as next intermediate stop before final destination
+        val insertIdx = max(0, waypoints.size - 1)
+        waypoints.add(insertIdx, Waypoint(lat, lon, label))
+        syncWaypointsJson()
+        navStatusText = "Adding stop: $label..."
+        netExecutor.execute {
+            recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = isRouteActive)
+        }
+    }
+
+    fun skipNextWaypoint() {
+        if (waypoints.size <= 1) {
+            speakText("No intermediate stop to skip")
+            return
+        }
+        val skipped = waypoints.removeAt(0)
+        syncWaypointsJson()
+        speakText("Skipped ${skipped.label}")
+        navStatusText = "Recalculating..."
+        netExecutor.execute {
+            recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = isRouteActive)
+        }
+    }
+
+    fun findNearestPetrolPump() {
+        navStatusText = "Searching nearby petrol pumps..."
+        netExecutor.execute {
+            try {
+                val query = "[out:json][timeout:6];node(around:5000,$liveLat,$liveLon)[\"amenity\"=\"fuel\"];out body 5;"
+                val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/3.0")
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                }
+                val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
+                var bestLat = 0.0
+                var bestLon = 0.0
+                var bestName = "Petrol Pump"
+                var bestDist = Double.MAX_VALUE
+
+                for (i in 0 until elements.length()) {
+                    val el = elements.getJSONObject(i)
+                    val pLat = el.optDouble("lat", 0.0)
+                    val pLon = el.optDouble("lon", 0.0)
+                    if (pLat == 0.0) continue
+                    val d = haversineMeters(liveLat, liveLon, pLat, pLon)
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestLat = pLat
+                        bestLon = pLon
+                        val tags = el.optJSONObject("tags")
+                        bestName = tags?.optString("name", "")?.ifEmpty { tags.optString("brand", "Petrol Pump") } ?: "Petrol Pump"
+                    }
+                }
+                if (bestDist == Double.MAX_VALUE) {
+                    navStatusText = "No petrol pump within 5 km"
+                    return@execute
+                }
+                val label = "$bestName (${(bestDist / 1000.0).let { String.format(Locale.US, "%.1f km", it) }})"
+                if (waypoints.isNotEmpty()) {
+                    waypoints.add(0, Waypoint(bestLat, bestLon, label))
+                } else {
+                    waypoints.add(Waypoint(bestLat, bestLon, label))
+                }
+                syncWaypointsJson()
+                recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = isRouteActive)
+            } catch (_: Exception) {
+                navStatusText = "Fuel search offline"
+            }
+        }
+    }
+
+    private fun handleRemoteHudCommand(cmd: String) {
+        try {
             if (cmd.contains("answer")) {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
                 @Suppress("DEPRECATION")
                 tm.acceptRingingCall()
             } else if (cmd.contains("decline")) {
+                val tm = getSystemService(Context.TELECOM_SERVICE) as TelecomManager
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     @Suppress("DEPRECATION")
                     tm.endCall()
                 }
+            } else if (cmd.contains("media_play")) {
+                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            } else if (cmd.contains("media_next")) {
+                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+            } else if (cmd.contains("media_prev")) {
+                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
             }
+        } catch (_: Exception) {}
+    }
+
+    private fun dispatchMediaKey(keyCode: Int) {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
         } catch (_: Exception) {}
     }
 
@@ -249,6 +561,9 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             liveBearing = (prevLoc.bearingTo(location) + 360f) % 360f
             prevLat = location.latitude
             prevLon = location.longitude
+            if (isRouteActive) {
+                recordedTrack.add(Triple(location.latitude, location.longitude, System.currentTimeMillis()))
+            }
         } else if (location.hasBearing() && location.bearing != 0f) {
             liveBearing = location.bearing
         }
@@ -267,9 +582,12 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     fun routeToCoordinates(targetLat: Double, targetLon: Double, label: String) {
+        waypoints.clear()
+        waypoints.add(Waypoint(targetLat, targetLon, label))
+        syncWaypointsJson()
         navStatusText = "Calculating route..."
         netExecutor.execute {
-            computeRouteWithGoogleOrFallback(liveLat, liveLon, targetLat, targetLon, "My Location", label, autoResumeActive = false)
+            recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = false)
         }
     }
 
@@ -303,7 +621,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     return@execute
                 }
 
-                computeRouteWithGoogleOrFallback(startLat, startLon, toPlace.first, toPlace.second, startName, toPlace.third, autoResumeActive = false)
+                waypoints.clear()
+                waypoints.add(Waypoint(toPlace.first, toPlace.second, toPlace.third))
+                syncWaypointsJson()
+                recomputeMultiWaypointRoute(startLat, startLon, startName, autoResumeActive = false)
             } catch (e: Exception) {
                 navStatusText = "Search error: ${e.message?.take(22)}"
             }
@@ -311,7 +632,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     private fun triggerAutoReroute() {
-        if (isRerouting || destLat == 0.0 || destLon == 0.0) return
+        if (isRerouting || waypoints.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastRerouteTimestampMs < 12000L) return
 
@@ -319,15 +640,14 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         lastRerouteTimestampMs = now
         nextTurnBanner = "Rerouting..."
         navStatusText = "Recalculating route..."
+        refreshForegroundNotification()
         speakText("Recalculating route")
 
         val snapLat = liveLat
         val snapLon = liveLon
-        val targetLabel = destLabel.ifEmpty { "Destination" }
-
         netExecutor.execute {
             try {
-                computeRouteWithGoogleOrFallback(snapLat, snapLon, destLat, destLon, "Current Location", targetLabel, autoResumeActive = true)
+                recomputeMultiWaypointRoute(snapLat, snapLon, "Current Location", autoResumeActive = true)
             } finally {
                 isRerouting = false
             }
@@ -339,7 +659,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val photonUrl = URL("https://photon.komoot.io/api/?limit=1&lat=$liveLat&lon=$liveLon&q=$encoded")
             val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/3.0 (Android)")
                 connectTimeout = 6000
                 readTimeout = 6000
             }
@@ -358,7 +678,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=$encoded")
             val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/3.0 (Android)")
                 connectTimeout = 6000
                 readTimeout = 6000
             }
@@ -371,35 +691,133 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 }
             }
         } catch (_: Exception) {}
-
         return null
     }
 
-    private fun computeRouteWithGoogleOrFallback(
-        sLat: Double,
-        sLon: Double,
-        tLat: Double,
-        tLon: Double,
-        fromLabel: String,
-        toLabel: String,
-        autoResumeActive: Boolean
-    ) {
-        if (GOOGLE_ROUTES_API_KEY.startsWith("AIza")) {
-            if (fetchGoogleTwoWheelerRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel, autoResumeActive)) {
+    private fun recomputeMultiWaypointRoute(sLat: Double, sLon: Double, fromLabel: String, autoResumeActive: Boolean) {
+        if (waypoints.isEmpty()) return
+        val finalWp = waypoints.last()
+
+        // Single-leg Google TWO_WHEELER when 1 destination and API key configured
+        if (waypoints.size == 1 && GOOGLE_ROUTES_API_KEY.startsWith("AIza")) {
+            if (fetchGoogleTwoWheelerRoute(sLat, sLon, finalWp.lat, finalWp.lon, fromLabel, finalWp.label, autoResumeActive)) {
                 return
             }
         }
-        fetchOsrmFallbackRoute(sLat, sLon, tLat, tLon, fromLabel, toLabel, autoResumeActive)
+
+        // Multi-waypoint OSRM routing (supports unlimited intermediate stops)
+        val coordBuilder = StringBuilder("$sLon,$sLat")
+        for (wp in waypoints) {
+            coordBuilder.append(";${wp.lon},${wp.lat}")
+        }
+        val coordStr = coordBuilder.toString()
+
+        val urlsToTry = listOf(
+            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$coordStr?overview=full&steps=true&geometries=geojson",
+            "https://router.project-osrm.org/route/v1/driving/$coordStr?overview=full&steps=true&geometries=geojson"
+        )
+
+        var osrmJson: JSONObject? = null
+        var lastErr = "Network error"
+        for (endpoint in urlsToTry) {
+            try {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/3.0 (Android)")
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode == 200) {
+                    val parsed = JSONObject(conn.inputStream.bufferedReader().readText())
+                    if ((parsed.optJSONArray("routes")?.length() ?: 0) > 0) {
+                        osrmJson = parsed
+                        break
+                    }
+                } else {
+                    lastErr = "HTTP ${conn.responseCode}"
+                }
+            } catch (e: Exception) {
+                lastErr = e.javaClass.simpleName
+            }
+        }
+
+        if (osrmJson == null) {
+            navStatusText = "Route failed ($lastErr)"
+            return
+        }
+
+        try {
+            val route0 = osrmJson.getJSONArray("routes").getJSONObject(0)
+            totalDurationSec = route0.optDouble("duration", 0.0)
+            val totalDistM = route0.optDouble("distance", 1.0)
+            totalRouteMeters = max(1.0, totalDistM)
+
+            val coordsJson = route0.getJSONObject("geometry").getJSONArray("coordinates")
+            val parsedCoords = mutableListOf<Pair<Double, Double>>()
+            val leafletPoly = JSONArray()
+            for (i in 0 until coordsJson.length()) {
+                val pt = coordsJson.getJSONArray(i)
+                val lat = pt.getDouble(1)
+                val lon = pt.getDouble(0)
+                parsedCoords.add(Pair(lat, lon))
+                leafletPoly.put(JSONArray().put(lat).put(lon))
+            }
+
+            val parsedSteps = mutableListOf<NavStep>()
+            val stepsUiArr = JSONArray()
+            val legs = route0.optJSONArray("legs")
+            if (legs != null) {
+                for (l in 0 until legs.length()) {
+                    val stepsArr = legs.getJSONObject(l).optJSONArray("steps") ?: JSONArray()
+                    for (i in 0 until stepsArr.length()) {
+                        val st = stepsArr.getJSONObject(i)
+                        val man = st.getJSONObject("maneuver")
+                        val loc = man.getJSONArray("location")
+                        val type = man.optString("type", "turn")
+                        val mod = man.optString("modifier", "straight")
+                        val stepDist = st.optDouble("distance", 0.0)
+                        val road = st.optString("name", "").ifEmpty { finalWp.label }
+                        parsedSteps.add(NavStep(loc.getDouble(1), loc.getDouble(0), "$type $mod", road, mod, stepDist))
+
+                        stepsUiArr.put(JSONObject().apply {
+                            put("dir", mod.replaceFirstChar { it.uppercase() })
+                            put("road", road)
+                            put("dist", if (stepDist >= 1000) String.format(Locale.US, "%.1f km", stepDist / 1000.0) else "${stepDist.roundToInt()} m")
+                        })
+                    }
+                }
+            }
+
+            routeCoords = parsedCoords
+            routeSteps = parsedSteps
+            activeRoutePolylineJson = leafletPoly.toString()
+            stepsListJson = stepsUiArr.toString()
+            lastGeoStreamLat = 0.0
+            lastGeoStreamLon = 0.0
+
+            val kmStr = String.format(Locale.US, "%.1f", totalDistM / 1000.0)
+            val mins = max(1, (totalDurationSec / 60.0).roundToInt())
+            val viaTxt = if (waypoints.size > 1) " (${waypoints.size - 1} stop)" else ""
+            routeSummaryTitle = "$fromLabel → ${finalWp.label}$viaTxt"
+            etaSummary = "$mins min • $kmStr km"
+
+            if (autoResumeActive) {
+                isRoutePreview = false
+                isRouteActive = true
+                lastRerouteTimestampMs = SystemClock.elapsedRealtime()
+                updateBuiltInRouteProgress()
+            } else {
+                isRouteActive = false
+                isRoutePreview = true
+                navStatusText = "Route Ready • $etaSummary"
+            }
+        } catch (_: Exception) {
+            navStatusText = "Parse error"
+        }
     }
 
     private fun fetchGoogleTwoWheelerRoute(
-        sLat: Double,
-        sLon: Double,
-        tLat: Double,
-        tLon: Double,
-        fromLabel: String,
-        toLabel: String,
-        autoResumeActive: Boolean
+        sLat: Double, sLon: Double, tLat: Double, tLon: Double,
+        fromLabel: String, toLabel: String, autoResumeActive: Boolean
     ): Boolean {
         try {
             val url = URL("https://routes.googleapis.com/directions/v2:computeRoutes")
@@ -412,14 +830,12 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 connectTimeout = 8000
                 readTimeout = 8000
             }
-
             val body = JSONObject().apply {
                 put("origin", JSONObject().put("location", JSONObject().put("latLng", JSONObject().put("latitude", sLat).put("longitude", sLon))))
                 put("destination", JSONObject().put("location", JSONObject().put("latLng", JSONObject().put("latitude", tLat).put("longitude", tLon))))
                 put("travelMode", "TWO_WHEELER")
                 put("polylineQuality", "HIGH_QUALITY")
             }
-
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode != 200) return false
 
@@ -429,16 +845,12 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
             val route0 = routes.getJSONObject(0)
             val distMeters = route0.optDouble("distanceMeters", 1.0)
-            val durStr = route0.optString("duration", "60s").removeSuffix("s")
-            totalDurationSec = durStr.toDoubleOrNull() ?: 60.0
+            totalDurationSec = route0.optString("duration", "60s").removeSuffix("s").toDoubleOrNull() ?: 60.0
             totalRouteMeters = max(1.0, distMeters)
 
-            val encodedPoly = route0.getJSONObject("polyline").getString("encodedPolyline")
-            val parsedCoords = decodeGooglePolyline(encodedPoly)
+            val parsedCoords = decodeGooglePolyline(route0.getJSONObject("polyline").getString("encodedPolyline"))
             val leafletPoly = JSONArray()
-            for (pt in parsedCoords) {
-                leafletPoly.put(JSONArray().put(pt.first).put(pt.second))
-            }
+            for (pt in parsedCoords) leafletPoly.put(JSONArray().put(pt.first).put(pt.second))
 
             val parsedSteps = mutableListOf<NavStep>()
             val stepsUiArr = JSONArray()
@@ -452,7 +864,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     val maneuver = navInst?.optString("maneuver", "STRAIGHT") ?: "STRAIGHT"
                     val instructionText = navInst?.optString("instructions", toLabel)?.substringBefore("\n") ?: toLabel
                     val stepDist = st.optDouble("distanceMeters", 0.0)
-
                     parsedSteps.add(NavStep(startLoc.getDouble("latitude"), startLoc.getDouble("longitude"), maneuver, instructionText, maneuver.lowercase(Locale.ROOT), stepDist))
                     stepsUiArr.put(JSONObject().apply {
                         put("dir", maneuver.replace("_", " "))
@@ -462,9 +873,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 }
             }
 
-            destLat = tLat
-            destLon = tLon
-            destLabel = toLabel
             routeCoords = parsedCoords
             routeSteps = parsedSteps
             activeRoutePolylineJson = leafletPoly.toString()
@@ -508,8 +916,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 result = result or ((b and 0x1f) shl shift)
                 shift += 5
             } while (b >= 0x20 && index < len)
-            val dlat = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
-            lat += dlat
+            lat += if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
 
             shift = 0
             result = 0
@@ -518,125 +925,11 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 result = result or ((b and 0x1f) shl shift)
                 shift += 5
             } while (b >= 0x20 && index < len)
-            val dlng = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
-            lng += dlng
+            lng += if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
 
             poly.add(Pair(lat / 1E5, lng / 1E5))
         }
         return poly
-    }
-
-    private fun fetchOsrmFallbackRoute(
-        sLat: Double,
-        sLon: Double,
-        tLat: Double,
-        tLon: Double,
-        fromLabel: String,
-        toLabel: String,
-        autoResumeActive: Boolean
-    ) {
-        val urlsToTry = listOf(
-            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$sLon,$sLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson",
-            "https://router.project-osrm.org/route/v1/driving/$sLon,$sLat;$tLon,$tLat?overview=full&steps=true&geometries=geojson"
-        )
-
-        var osrmJson: JSONObject? = null
-        var lastErr = "Network error"
-
-        for (endpoint in urlsToTry) {
-            try {
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.7 (Android)")
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                }
-                if (conn.responseCode == 200) {
-                    val parsed = JSONObject(conn.inputStream.bufferedReader().readText())
-                    if ((parsed.optJSONArray("routes")?.length() ?: 0) > 0) {
-                        osrmJson = parsed
-                        break
-                    }
-                } else {
-                    lastErr = "HTTP ${conn.responseCode}"
-                }
-            } catch (e: Exception) {
-                lastErr = e.javaClass.simpleName
-            }
-        }
-
-        if (osrmJson == null) {
-            navStatusText = "Route failed ($lastErr)"
-            return
-        }
-
-        try {
-            val route0 = osrmJson.getJSONArray("routes").getJSONObject(0)
-            totalDurationSec = route0.optDouble("duration", 0.0)
-            val totalDistM = route0.optDouble("distance", 1.0)
-            totalRouteMeters = max(1.0, totalDistM)
-
-            val coordsJson = route0.getJSONObject("geometry").getJSONArray("coordinates")
-            val parsedCoords = mutableListOf<Pair<Double, Double>>()
-            val leafletPoly = JSONArray()
-            for (i in 0 until coordsJson.length()) {
-                val pt = coordsJson.getJSONArray(i)
-                val lat = pt.getDouble(1)
-                val lon = pt.getDouble(0)
-                parsedCoords.add(Pair(lat, lon))
-                leafletPoly.put(JSONArray().put(lat).put(lon))
-            }
-
-            val parsedSteps = mutableListOf<NavStep>()
-            val stepsUiArr = JSONArray()
-            val legs = route0.optJSONArray("legs")
-            if (legs != null && legs.length() > 0) {
-                val stepsArr = legs.getJSONObject(0).optJSONArray("steps") ?: JSONArray()
-                for (i in 0 until stepsArr.length()) {
-                    val st = stepsArr.getJSONObject(i)
-                    val man = st.getJSONObject("maneuver")
-                    val loc = man.getJSONArray("location")
-                    val type = man.optString("type", "turn")
-                    val mod = man.optString("modifier", "straight")
-                    val stepDist = st.optDouble("distance", 0.0)
-                    val road = st.optString("name", "").ifEmpty { toLabel }
-                    parsedSteps.add(NavStep(loc.getDouble(1), loc.getDouble(0), "$type $mod", road, mod, stepDist))
-
-                    stepsUiArr.put(JSONObject().apply {
-                        put("dir", mod.replaceFirstChar { it.uppercase() })
-                        put("road", road)
-                        put("dist", if (stepDist >= 1000) String.format(Locale.US, "%.1f km", stepDist / 1000.0) else "${stepDist.roundToInt()} m")
-                    })
-                }
-            }
-
-            destLat = tLat
-            destLon = tLon
-            destLabel = toLabel
-            routeCoords = parsedCoords
-            routeSteps = parsedSteps
-            activeRoutePolylineJson = leafletPoly.toString()
-            stepsListJson = stepsUiArr.toString()
-            lastGeoStreamLat = 0.0
-            lastGeoStreamLon = 0.0
-
-            val kmStr = String.format(Locale.US, "%.1f", totalDistM / 1000.0)
-            val mins = max(1, (totalDurationSec / 60.0).roundToInt())
-            routeSummaryTitle = "$fromLabel → $toLabel"
-            etaSummary = "$mins min • $kmStr km"
-
-            if (autoResumeActive) {
-                isRoutePreview = false
-                isRouteActive = true
-                lastRerouteTimestampMs = SystemClock.elapsedRealtime()
-                updateBuiltInRouteProgress()
-            } else {
-                isRouteActive = false
-                isRoutePreview = true
-                navStatusText = "Route Ready • $etaSummary"
-            }
-        } catch (_: Exception) {
-            navStatusText = "Parse error"
-        }
     }
 
     private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -648,7 +941,17 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     private fun updateBuiltInRouteProgress() {
-        if (!isRouteActive || routeCoords.isEmpty()) return
+        if (!isRouteActive || routeCoords.isEmpty() || waypoints.isEmpty()) return
+
+        // Auto-advance intermediate waypoint when within 25m
+        if (waypoints.size > 1) {
+            val nextWp = waypoints[0]
+            if (haversineMeters(liveLat, liveLon, nextWp.lat, nextWp.lon) < 25.0) {
+                waypoints.removeAt(0)
+                syncWaypointsJson()
+                speakText("Reached ${nextWp.label}. Continuing to ${waypoints.first().label}")
+            }
+        }
 
         var closestIdx = 0
         var minDist = Double.MAX_VALUE
@@ -660,7 +963,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             }
         }
 
-        // Off-route detection: if >35m away from the active polyline with valid GPS accuracy, recalculate automatically
         if (hasRealGps && minDist > 35.0 && (liveAccuracyMeters in 1..40)) {
             triggerAutoReroute()
             return
@@ -687,21 +989,23 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             }
         }
 
-        val remMeters = haversineMeters(liveLat, liveLon, destLat, destLon)
+        val finalWp = waypoints.last()
+        val remMeters = haversineMeters(liveLat, liveLon, finalWp.lat, finalWp.lon)
         val rawPct = (((totalRouteMeters - remMeters) / totalRouteMeters) * 100.0).roundToInt()
         val progressPct = max(0, min(100, rawPct))
 
         val curLoc = Location("").apply { latitude = liveLat; longitude = liveLon }
-        val dstLoc = Location("").apply { latitude = destLat; longitude = destLon }
+        val dstLoc = Location("").apply { latitude = finalWp.lat; longitude = finalWp.lon }
         val destBearing = ((curLoc.bearingTo(dstLoc) + 360f) % 360f).toInt()
 
         val distFormatted = if (distToTurn >= 1000.0) String.format(Locale.US, "%.1f km", distToTurn / 1000.0) else "${distToTurn.roundToInt()} m"
         val remKm = String.format(Locale.US, "%.1f", remMeters / 1000.0)
         val etaMins = max(1, (totalDurationSec / 60.0).roundToInt())
-        val roadTitle = (nextStep?.roadName ?: destLabel).take(26)
+        val roadTitle = (nextStep?.roadName ?: finalWp.label).take(26)
 
         nextTurnBanner = "$distFormatted • $roadTitle"
         etaSummary = "$etaMins min • $remKm km"
+        refreshForegroundNotification()
 
         sendJson(JSONObject().apply {
             put("type", "nav")
@@ -711,6 +1015,8 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             put("road", roadTitle)
             put("eta", etaSummary)
             put("speed", "$liveSpeedKmh km/h")
+            put("overspeed", liveSpeedKmh > speedLimitKmh)
+            put("night", isNightActive())
             put("lat", String.format(Locale.US, "%.6f", liveLat).toDouble())
             put("lon", String.format(Locale.US, "%.6f", liveLon).toDouble())
             put("bearing", liveBearing.toInt())
@@ -765,7 +1071,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/2.7")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/3.0")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
@@ -815,6 +1121,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             override fun run() {
                 if (liveSpeedKmh > 2) movingTimeSeconds += 3L
                 if (isRouteActive && hasRealGps) updateBuiltInRouteProgress()
+                pollActiveMediaSession()
                 val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
                 phoneBatteryPct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
                 val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
@@ -822,6 +1129,8 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     put("type", "status")
                     put("battery", phoneBatteryPct)
                     put("time", timeStr)
+                    put("night", isNightActive())
+                    if (mediaTitle.isNotEmpty()) put("media", mediaTitle.take(24))
                     if (hasRealGps) {
                         put("lat", String.format(Locale.US, "%.6f", liveLat).toDouble())
                         put("lon", String.format(Locale.US, "%.6f", liveLon).toDouble())
@@ -832,6 +1141,22 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }, 2000L)
     }
 
+    private fun pollActiveMediaSession() {
+        try {
+            val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val controllers = msm.getActiveSessions(ComponentName(this, MotoNavBridgeService::class.java))
+            if (controllers.isNotEmpty()) {
+                val meta = controllers[0].metadata
+                val title = meta?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE) ?: ""
+                val artist = meta?.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+                if (title.isNotEmpty()) {
+                    mediaTitle = title
+                    mediaArtist = artist
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
     fun startBleScan() {
         if (isScanning || rxCharacteristic != null) return
         val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return
@@ -840,6 +1165,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         isScanning = true
         statusText = "Scanning..."
+        refreshForegroundNotification()
         scanner.startScan(listOf(filter), settings, scanCallback)
     }
 
@@ -850,6 +1176,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
             adapter?.bluetoothLeScanner?.stopScan(this)
             statusText = "Connecting..."
+            refreshForegroundNotification()
             bluetoothGatt = result.device.connectGatt(this@MotoNavBridgeService, false, gattCallback)
         }
     }
@@ -862,6 +1189,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 rxCharacteristic = null
                 isWriting = false
                 statusText = "Disconnected"
+                refreshForegroundNotification()
                 handler.postDelayed({ startBleScan() }, 2000L)
             }
         }
@@ -889,21 +1217,21 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 }
             }
             statusText = if (rxCharacteristic != null) "BLE Live" else "UUID Error"
+            refreshForegroundNotification()
         }
 
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, c: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
             val cmd = c.value?.toString(Charsets.UTF_8) ?: return
-            handleRemoteCallAction(cmd)
+            handleRemoteHudCommand(cmd)
         }
 
         override fun onCharacteristicChanged(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            handleRemoteCallAction(value.toString(Charsets.UTF_8))
+            handleRemoteHudCommand(value.toString(Charsets.UTF_8))
         }
 
-        override fun onCharacteristicWrite(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-        }
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {}
     }
 
     fun sendJson(obj: JSONObject) {
@@ -957,6 +1285,12 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: text
         if (title.isEmpty() && bigText.isEmpty()) return
+
+        if (p.contains("spotify") || p.contains("music") || p.contains("youtube")) {
+            mediaTitle = title
+            mediaArtist = bigText
+            return
+        }
 
         val appLabel = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
