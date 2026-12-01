@@ -45,6 +45,11 @@ class MainActivity : AppCompatActivity() {
 
     inner class MotoBridgeJS {
         @JavascriptInterface
+        fun searchPlaces(query: String): String {
+            return MotoNavBridgeService.instance?.searchSuggestionsNative(query) ?: "[]"
+        }
+
+        @JavascriptInterface
         fun planRoute(fromText: String, toText: String) {
             ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
             MotoNavBridgeService.instance?.planFromToRoute(fromText, toText)
@@ -53,7 +58,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun routeToPin(lat: Double, lon: Double, label: String) {
             ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
-            MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label)
+            MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label, autoStart = false)
         }
 
         @JavascriptInterface
@@ -69,7 +74,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun findFuel() {
             ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
-            MotoNavBridgeService.instance?.findNearestPetrolPump()
+            MotoNavBridgeService.instance?.findNearestPetrolPump(autoStart = false)
         }
 
         @JavascriptInterface
@@ -116,8 +121,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun saveSettings(limit: Int, nightMode: Int) {
-            MotoNavBridgeService.instance?.saveSettings(limit, nightMode)
+        fun saveSettings(limit: Int, nightMode: Int, is24h: Boolean, skinIdx: Int) {
+            MotoNavBridgeService.instance?.saveSettings(limit, nightMode, is24h, skinIdx)
+        }
+
+        @JavascriptInterface
+        fun saveServiceDetails(cInt: Int, cDone: Double, oInt: Int, oDone: Double, fInt: Int, fDone: Double) {
+            MotoNavBridgeService.instance?.saveServiceConfig(cInt, cDone, oInt, oDone, fInt, fDone)
         }
 
         @JavascriptInterface
@@ -195,6 +205,7 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
             settings.allowContentAccess = true
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             settings.userAgentString = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
             webChromeClient = WebChromeClient()
@@ -212,7 +223,7 @@ class MainActivity : AppCompatActivity() {
         ))
         setContentView(root)
 
-        webView.loadDataWithBaseURL("https://motonav.local/", buildCockpitHtml(), "text/html", "UTF-8", null)
+        webView.loadDataWithBaseURL("https://localhost/", buildCockpitHtml(), "text/html", "UTF-8", null)
 
         requestAllPermissions()
         ContextCompat.startForegroundService(this, Intent(this, MotoNavBridgeService::class.java))
@@ -247,6 +258,15 @@ class MainActivity : AppCompatActivity() {
                         put("speedLimit", MotoNavBridgeService.speedLimitKmh)
                         put("night", MotoNavBridgeService.instance?.isNightActive() ?: true)
                         put("nightMode", MotoNavBridgeService.nightModeOverride)
+                        put("clock24h", MotoNavBridgeService.clock24h)
+                        put("skinIdx", MotoNavBridgeService.clusterSkinIdx)
+                        put("weather", MotoNavBridgeService.weatherSummary)
+                        put("cInt", MotoNavBridgeService.chainIntervalKm)
+                        put("cDone", MotoNavBridgeService.chainDoneKm.toInt())
+                        put("oInt", MotoNavBridgeService.oilIntervalKm)
+                        put("oDone", MotoNavBridgeService.oilDoneKm.toInt())
+                        put("fInt", MotoNavBridgeService.filterIntervalKm)
+                        put("fDone", MotoNavBridgeService.filterDoneKm.toInt())
                         put("media", MotoNavBridgeService.mediaTitle)
                         put("maxSpeed", MotoNavBridgeService.maxSpeedKmh)
                         put("avgSpeed", avgSpd)
@@ -316,7 +336,7 @@ class MainActivity : AppCompatActivity() {
     .tab-page { position: absolute; top: 0; left: 0; right: 0; bottom: 58px; display: none; overflow-y: auto; }
     .tab-page.active { display: block; }
     #pageMap { overflow: hidden; }
-    #map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #1D2430; }
+    #map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #1E2633; }
     .maplibregl-ctrl-attrib, .maplibregl-ctrl-logo { display: none !important; }
 
     .gmap-search-wrap {
@@ -348,6 +368,7 @@ class MainActivity : AppCompatActivity() {
       border-radius: 99px; padding: 6px 11px; font-size: 11px; font-weight: 800;
       white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
     }
+    .q-chip.active { background: #1A3A5A; border-color: #38BDF8; color: #38BDF8; }
     .q-chip.sos { background: #4A1515; border-color: #EA4335; color: #F28B82; }
 
     .from-to-card {
@@ -405,10 +426,10 @@ class MainActivity : AppCompatActivity() {
     }
     .gmap-fab.active { color: #8AB4F8; border-color: #8AB4F8; }
 
-    /* FLOATING GLASS CLOCK & DATE WIDGET OVER MAP (BOTTOM-LEFT) */
+    /* FLOATING GLASS CLOCK, DATE & WEATHER WIDGET OVER MAP */
     .map-clock-card {
       position: absolute; left: 14px; bottom: 152px; z-index: 11;
-      background: rgba(18, 22, 30, 0.86);
+      background: rgba(18, 22, 30, 0.88);
       backdrop-filter: blur(8px);
       border: 1.5px solid rgba(0, 229, 255, 0.45);
       border-radius: 16px;
@@ -417,13 +438,13 @@ class MainActivity : AppCompatActivity() {
       pointer-events: none;
     }
     .mc-time {
-      font-size: 20px; font-weight: 900; color: #FFFFFF; line-height: 1;
+      font-size: 19px; font-weight: 900; color: #FFFFFF; line-height: 1;
       font-variant-numeric: tabular-nums; letter-spacing: -0.5px;
     }
     .mc-time span { color: #00E5FF; }
     .mc-date {
       font-size: 9.5px; font-weight: 800; color: #8AB4F8;
-      letter-spacing: 0.6px; margin-top: 3px; text-transform: uppercase;
+      letter-spacing: 0.5px; margin-top: 3px; text-transform: uppercase;
     }
 
     .gmap-speed-circle {
@@ -490,6 +511,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     .setup-card { background: #202124; border: 1px solid #3C4043; border-radius: 16px; padding: 14px; margin-bottom: 10px; }
+    .srv-form-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; }
+    .srv-form-row input {
+      width: 74px; background: #303134; border: 1px solid #4A4D51; color: #FFF;
+      border-radius: 8px; padding: 6px 8px; font-size: 12px; text-align: right;
+    }
+    .skin-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-top: 8px; }
+    .skin-btn {
+      background: #303134; border: 1.5px solid #4A4D51; color: #E8EAED;
+      border-radius: 10px; padding: 8px 4px; font-size: 11px; font-weight: 800; text-align: center;
+    }
+    .skin-btn.active { border-color: #00E5FF; background: #143246; color: #00E5FF; }
+
     .full-btn {
       width: 100%; background: #202124; border: 1px solid #3C4043; color: #E8EAED;
       padding: 12px; border-radius: 12px; font-size: 13px; font-weight: 800; margin-bottom: 8px; text-align: left;
@@ -521,7 +554,7 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
 
-  <!-- TAB 1: MAP + LIVE CLOCK/DATE CARD -->
+  <!-- TAB 1: MAP + LIVE CLOCK/DATE/WEATHER CARD -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
@@ -576,10 +609,10 @@ class MainActivity : AppCompatActivity() {
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
     </div>
 
-    <!-- LIVE CLOCK & DATE CARD OVER MAP -->
+    <!-- LIVE CLOCK, DATE & WEATHER CARD OVER MAP -->
     <div class="map-clock-card">
       <div class="mc-time" id="mapClockTime">--<span>:</span>--</div>
-      <div class="mc-date" id="mapClockDate">TUE 01 DEC</div>
+      <div class="mc-date" id="mapClockDate">TUE 01 DEC • 28°C</div>
     </div>
 
     <div class="gmap-speed-circle" id="speedCircle">
@@ -634,18 +667,36 @@ class MainActivity : AppCompatActivity() {
     <div id="rideHistoryList"><div style="color:#9AA0A6; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
-  <!-- TAB 3: ROUND HUD, SPEED LIMIT & THEME SETTINGS -->
+  <!-- TAB 3: ROUND HUD SKINS, CLOCK FORMAT, SERVICE INTERVALS & SETTINGS -->
   <div id="pageHud" class="tab-page pad-page">
-    <div class="page-title">ESP32 Round HUD & Riding Settings</div>
+    <div class="page-title">ESP32 Round HUD & Bike Setup</div>
     <div class="setup-card">
-      <div style="font-size:12px; color:#9AA0A6;">Bluetooth Link & Active Media</div>
+      <div style="font-size:12px; color:#9AA0A6;">Bluetooth Link & Weather</div>
       <div style="font-size:17px; font-weight:900; color:#81C995; margin-top:3px;" id="hudBleText">Scanning...</div>
       <div style="font-size:12px; color:#FFD600; margin-top:4px;" id="hudMediaText">Media: None</div>
       <div class="json-box" id="hudLastJson">Last Packet: None</div>
     </div>
 
+    <!-- CLUSTER SKIN SELECTOR (SYNCED TO ESP32 HUD) -->
     <div class="setup-card">
-      <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Speed Alert & Day/Night Theme</div>
+      <div style="font-size:13px; font-weight:800; color:#E8EAED;">Round HUD Cluster Skin</div>
+      <div class="skin-grid" id="skinGrid">
+        <button class="skin-btn active" onclick="selectSkin(0)">Pulsar Blue</button>
+        <button class="skin-btn" onclick="selectSkin(1)">Beeline Gold</button>
+        <button class="skin-btn" onclick="selectSkin(2)">KTM Orange</button>
+        <button class="skin-btn" onclick="selectSkin(3)">Ninja Green</button>
+        <button class="skin-btn" onclick="selectSkin(4)">Ducati Red</button>
+        <button class="skin-btn" onclick="selectSkin(5)">Stealth White</button>
+      </div>
+    </div>
+
+    <!-- CLOCK FORMAT, SPEED LIMIT & NIGHT THEME -->
+    <div class="setup-card">
+      <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Clock Format, Speed Alert & Theme</div>
+      <div style="display:flex; gap:6px; margin-bottom:8px;">
+        <button class="q-chip active" id="btn12h" onclick="setClockFormat(false)">12-Hr AM/PM</button>
+        <button class="q-chip" id="btn24h" onclick="setClockFormat(true)">24-Hr</button>
+      </div>
       <div style="display:flex; gap:6px; margin-bottom:8px;">
         <button class="q-chip" onclick="setSpeedLimit(60)">Limit 60</button>
         <button class="q-chip" onclick="setSpeedLimit(80)">Limit 80</button>
@@ -658,6 +709,24 @@ class MainActivity : AppCompatActivity() {
         <button class="q-chip" onclick="setThemeMode(2)">Night</button>
         <span style="font-size:12px; color:#81C995; align-self:center; margin-left:4px;" id="curThemeLbl">Auto</span>
       </div>
+    </div>
+
+    <!-- BIKE SERVICE INTERVALS & CURRENT USAGE EDITOR -->
+    <div class="setup-card">
+      <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Bike Service Intervals & Done (km)</div>
+      <div class="srv-form-row">
+        <span>Chain Lube (Interval / Done)</span>
+        <div><input id="inChainInt" type="number" value="500"> / <input id="inChainDone" type="number" value="80"></div>
+      </div>
+      <div class="srv-form-row">
+        <span>Engine Oil (Interval / Done)</span>
+        <div><input id="inOilInt" type="number" value="3000"> / <input id="inOilDone" type="number" value="550"></div>
+      </div>
+      <div class="srv-form-row">
+        <span>Air Filter (Interval / Done)</span>
+        <div><input id="inFilterInt" type="number" value="6000"> / <input id="inFilterDone" type="number" value="600"></div>
+      </div>
+      <button class="full-btn blue" style="text-align:center; margin-top:4px; margin-bottom:0;" onclick="applyServiceDetails()">Save & Sync Service to HUD</button>
     </div>
 
     <button class="full-btn blue" onclick="AndroidBridge.reconnectBle()">1. Connect / Reconnect to MotoNav-Bridge</button>
@@ -680,14 +749,23 @@ class MainActivity : AppCompatActivity() {
 
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script>
-    let curSpeedLimit = 80, curNightMode = 0, lastNightState = null;
+    let curSpeedLimit = 80, curNightMode = 0, curClock24h = false, curSkinIdx = 0, lastNightState = null;
+    let curWeatherStr = '--°C', srvLoadedOnce = false;
 
     function updateMapClock() {
       const now = new Date();
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      document.getElementById('mapClockTime').innerHTML = hh + '<span>:</span>' + mm;
-      document.getElementById('mapClockDate').innerText = now.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short' }).toUpperCase();
+      let hh = now.getHours();
+      let ampm = '';
+      if (!curClock24h) {
+        ampm = hh >= 12 ? ' PM' : ' AM';
+        hh = hh % 12;
+        if (hh === 0) hh = 12;
+      }
+      const hhStr = String(hh).padStart(2, '0');
+      const mmStr = String(now.getMinutes()).padStart(2, '0');
+      document.getElementById('mapClockTime').innerHTML = hhStr + '<span>:</span>' + mmStr + '<small style="font-size:11px;color:#00E5FF;">' + ampm + '</small>';
+      const datePart = now.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short' }).toUpperCase();
+      document.getElementById('mapClockDate').innerText = datePart + ' • ' + curWeatherStr;
     }
     updateMapClock();
     setInterval(updateMapClock, 1000);
@@ -701,17 +779,42 @@ class MainActivity : AppCompatActivity() {
       if (pageId === 'pageStats') renderRideHistory();
     }
 
+    function selectSkin(idx) {
+      curSkinIdx = idx;
+      document.querySelectorAll('#skinGrid .skin-btn').forEach(function(b, i) { b.classList.toggle('active', i === idx); });
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
+    }
+
+    function setClockFormat(is24h) {
+      curClock24h = is24h;
+      document.getElementById('btn12h').classList.toggle('active', !is24h);
+      document.getElementById('btn24h').classList.toggle('active', is24h);
+      updateMapClock();
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
+    }
+
     function setSpeedLimit(lim) {
       curSpeedLimit = lim;
       document.getElementById('curLimitLbl').innerText = lim + ' km/h';
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode);
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
     }
 
     function setThemeMode(mode) {
       curNightMode = mode;
       const names = ['Auto', 'Day', 'Night'];
       document.getElementById('curThemeLbl').innerText = names[mode];
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode);
+      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
+    }
+
+    function applyServiceDetails() {
+      const cInt = parseInt(document.getElementById('inChainInt').value) || 500;
+      const cDone = parseFloat(document.getElementById('inChainDone').value) || 0;
+      const oInt = parseInt(document.getElementById('inOilInt').value) || 3000;
+      const oDone = parseFloat(document.getElementById('inOilDone').value) || 0;
+      const fInt = parseInt(document.getElementById('inFilterInt').value) || 6000;
+      const fDone = parseFloat(document.getElementById('inFilterDone').value) || 0;
+      AndroidBridge.saveServiceDetails(cInt, cDone, oInt, oDone, fInt, fDone);
+      alert('Service intervals synced to your Round HUD!');
     }
 
     function useSavedPlace(slot) {
@@ -738,16 +841,15 @@ class MainActivity : AppCompatActivity() {
       }).join('');
     }
 
-    // RELIABLE MULTI-PROVIDER MAP STYLES (STREET / DARK NAVIGATION / SATELLITE)
     const mapStyles = [
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
@@ -764,7 +866,7 @@ class MainActivity : AppCompatActivity() {
       container: 'map',
       style: mapStyles[0],
       center: [88.3639, 22.5726],
-      zoom: 15,
+      zoom: 15.2,
       pitch: 45,
       bearing: 0
     });
@@ -849,23 +951,19 @@ class MainActivity : AppCompatActivity() {
     function onTypeSearch(q) {
       clearTimeout(searchTimer);
       const box = document.getElementById('sugBox');
-      if (!q || q.length < 3) { box.style.display = 'none'; return; }
+      if (!q || q.trim().length < 2) { box.style.display = 'none'; return; }
       searchTimer = setTimeout(function() {
-        fetch('https://photon.komoot.io/api/?limit=5&lat=' + currentLat + '&lon=' + currentLon + '&q=' + encodeURIComponent(q))
-          .then(function(r) { return r.json(); })
-          .then(function(data) {
-            if (!data.features || data.features.length === 0) { box.style.display = 'none'; return; }
-            box.innerHTML = data.features.map(function(f) {
-              const name = f.properties.name || f.properties.street || 'Location';
-              const sub = [f.properties.city, f.properties.state].filter(Boolean).join(', ');
-              const lat = f.geometry.coordinates[1];
-              const lon = f.geometry.coordinates[0];
-              const safeName = name.replace(/'/g, '');
-              return '<div class="sug-item"><div style="flex:1;" onclick="selectSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')"><b>' + name + '</b><div class="sug-sub">' + sub + '</div></div><button class="sug-stop-btn" onclick="addStopSuggestion(' + lat + ',' + lon + ',\'' + safeName + '\')">+ Stop</button></div>';
-            }).join('');
-            box.style.display = 'flex';
-          }).catch(function() {});
-      }, 300);
+        try {
+          const raw = AndroidBridge.searchPlaces(q);
+          const list = JSON.parse(raw || '[]');
+          if (!list || list.length === 0) { box.style.display = 'none'; return; }
+          box.innerHTML = list.map(function(item) {
+            const safeName = (item.name || 'Location').replace(/'/g, '');
+            return '<div class="sug-item"><div style="flex:1;" onclick="selectSuggestion(' + item.lat + ',' + item.lon + ',\'' + safeName + '\')"><b>' + safeName + '</b><div class="sug-sub">' + (item.sub || '') + '</div></div><button class="sug-stop-btn" onclick="addStopSuggestion(' + item.lat + ',' + item.lon + ',\'' + safeName + '\')">+ Stop</button></div>';
+          }).join('');
+          box.style.display = 'flex';
+        } catch (e) {}
+      }, 280);
     }
 
     function selectSuggestion(lat, lon, name) {
@@ -901,7 +999,7 @@ class MainActivity : AppCompatActivity() {
     function toggle3DTilt() {
       is3DTilt = !is3DTilt;
       document.getElementById('tiltBtn').classList.toggle('active', is3DTilt);
-      map.easeTo({ pitch: is3DTilt ? 58 : 0, bearing: is3DTilt ? currentBearing : 0, duration: 400 });
+      map.easeTo({ pitch: is3DTilt ? 55 : 0, bearing: is3DTilt ? currentBearing : 0, duration: 400 });
     }
 
     function recenterCamera() {
@@ -909,8 +1007,8 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('followBtn').classList.add('active');
       map.easeTo({
         center: [currentLon, currentLat],
-        zoom: 17,
-        pitch: is3DTilt ? 58 : 0,
+        zoom: 16.0,
+        pitch: is3DTilt ? 55 : 0,
         bearing: is3DTilt ? currentBearing : 0,
         duration: 500
       });
@@ -936,10 +1034,30 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('statAlt').innerText = d.alt + ' m';
       document.getElementById('statGpsAcc').innerText = d.acc > 0 ? d.acc + ' m' : 'Searching';
 
+      if (d.weather) curWeatherStr = d.weather;
+      curClock24h = Boolean(d.clock24h);
+      document.getElementById('btn12h').classList.toggle('active', !curClock24h);
+      document.getElementById('btn24h').classList.toggle('active', curClock24h);
+
+      if (typeof d.skinIdx === 'number') {
+        curSkinIdx = d.skinIdx;
+        document.querySelectorAll('#skinGrid .skin-btn').forEach(function(b, i) { b.classList.toggle('active', i === curSkinIdx); });
+      }
+
+      if (!srvLoadedOnce && d.cInt) {
+        srvLoadedOnce = true;
+        document.getElementById('inChainInt').value = d.cInt;
+        document.getElementById('inChainDone').value = d.cDone;
+        document.getElementById('inOilInt').value = d.oInt;
+        document.getElementById('inOilDone').value = d.oDone;
+        document.getElementById('inFilterInt').value = d.fInt;
+        document.getElementById('inFilterDone').value = d.fDone;
+      }
+
       const spdCircle = document.getElementById('speedCircle');
       spdCircle.classList.toggle('overspeed', d.speed > d.speedLimit);
 
-      document.getElementById('hudBleText').innerText = d.ble;
+      document.getElementById('hudBleText').innerText = d.ble + ' • Weather: ' + (d.weather || '--');
       document.getElementById('hudMediaText').innerText = d.media ? ('Playing: ' + d.media) : 'Media: None';
       document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
 
@@ -997,12 +1115,12 @@ class MainActivity : AppCompatActivity() {
 
         if (!initialCentered && d.hasGps) {
           initialCentered = true;
-          map.jumpTo({ center: [currentLon, currentLat], zoom: 16, pitch: is3DTilt ? 45 : 0 });
+          map.jumpTo({ center: [currentLon, currentLat], zoom: 15.2, pitch: is3DTilt ? 45 : 0 });
         } else if (autoFollow) {
           map.easeTo({
             center: [currentLon, currentLat],
             bearing: is3DTilt ? currentBearing : 0,
-            pitch: is3DTilt ? 58 : 0,
+            pitch: is3DTilt ? 55 : 0,
             duration: 850
           });
         }
