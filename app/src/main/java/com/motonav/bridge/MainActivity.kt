@@ -438,7 +438,6 @@ class MainActivity : AppCompatActivity() {
     }
     .gmap-fab.active { color: #8AB4F8; border-color: #8AB4F8; }
 
-    /* FLOATING GLASS CLOCK, DATE & WEATHER WIDGET OVER MAP */
     .map-clock-card {
       position: absolute; left: 14px; bottom: 152px; z-index: 11;
       background: rgba(18, 22, 30, 0.88);
@@ -683,7 +682,6 @@ class MainActivity : AppCompatActivity() {
   <div id="pageHud" class="tab-page pad-page">
     <div class="page-title">ESP32 Round HUD & Pairing</div>
 
-    <!-- BLUETOOTH DEVICE SCANNER & PAIR LIST -->
     <div class="setup-card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
         <div>
@@ -699,7 +697,6 @@ class MainActivity : AppCompatActivity() {
       <div class="json-box" id="hudLastJson">Last Packet: None</div>
     </div>
 
-    <!-- CLUSTER SKIN SELECTOR (SYNCED TO ESP32 HUD) -->
     <div class="setup-card">
       <div style="font-size:13px; font-weight:800; color:#E8EAED;">Round HUD Cluster Skin</div>
       <div class="skin-grid" id="skinGrid">
@@ -712,7 +709,6 @@ class MainActivity : AppCompatActivity() {
       </div>
     </div>
 
-    <!-- CLOCK FORMAT, SPEED LIMIT & NIGHT THEME -->
     <div class="setup-card">
       <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Clock Format, Speed Alert & Theme</div>
       <div style="display:flex; gap:6px; margin-bottom:8px;">
@@ -733,7 +729,6 @@ class MainActivity : AppCompatActivity() {
       </div>
     </div>
 
-    <!-- BIKE SERVICE INTERVALS & CURRENT USAGE EDITOR -->
     <div class="setup-card">
       <div style="font-size:13px; font-weight:800; color:#E8EAED; margin-bottom:8px;">Bike Service Intervals & Done (km)</div>
       <div class="srv-form-row">
@@ -770,6 +765,9 @@ class MainActivity : AppCompatActivity() {
 
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script>
+    const OLA_MAPS_API_KEY = "PASTE_YOUR_OLA_MAPS_API_KEY_HERE";
+    const hasOlaMapsKey = OLA_MAPS_API_KEY && !OLA_MAPS_API_KEY.startsWith("PASTE_");
+
     let curSpeedLimit = 80, curNightMode = 0, curClock24h = false, curSkinIdx = 0, lastNightState = null;
     let curWeatherStr = '--°C', srvLoadedOnce = false;
 
@@ -862,7 +860,11 @@ class MainActivity : AppCompatActivity() {
       }).join('');
     }
 
-    const mapStyles = [
+    const mapStyles = hasOlaMapsKey ? [
+      'https://api.olamaps.io/tiles/vector/v1/styles/default-light-standard/style.json',
+      'https://api.olamaps.io/tiles/vector/v1/styles/default-dark-standard/style.json',
+      'https://api.olamaps.io/tiles/vector/v1/styles/default-dark-standard-satellite/style.json'
+    ] : [
       {
         version: 8,
         sources: { base: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
@@ -889,7 +891,17 @@ class MainActivity : AppCompatActivity() {
       center: [88.3639, 22.5726],
       zoom: 15.2,
       pitch: 45,
-      bearing: 0
+      bearing: 0,
+      transformRequest: function(url, resourceType) {
+        if (hasOlaMapsKey && url && url.indexOf('api.olamaps.io') !== -1) {
+          const sep = url.indexOf('?') !== -1 ? '&' : '?';
+          return {
+            url: url + sep + 'api_key=' + encodeURIComponent(OLA_MAPS_API_KEY),
+            headers: { 'X-Request-Id': 'motonav-' + Date.now() }
+          };
+        }
+        return { url: url };
+      }
     });
 
     function ensureRouteLayers() {
