@@ -212,7 +212,7 @@ class MainActivity : AppCompatActivity() {
         ))
         setContentView(root)
 
-        webView.loadDataWithBaseURL(null, buildCockpitHtml(), "text/html", "UTF-8", null)
+        webView.loadDataWithBaseURL("https://motonav.local/", buildCockpitHtml(), "text/html", "UTF-8", null)
 
         requestAllPermissions()
         ContextCompat.startForegroundService(this, Intent(this, MotoNavBridgeService::class.java))
@@ -289,7 +289,8 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.READ_CONTACTS,
-            Manifest.permission.ANSWER_PHONE_CALLS
+            Manifest.permission.ANSWER_PHONE_CALLS,
+            Manifest.permission.SEND_SMS
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_SCAN)
@@ -310,12 +311,12 @@ class MainActivity : AppCompatActivity() {
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Roboto', system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
-    body, html { width: 100%; height: 100%; overflow: hidden; background: #11141A; color: #fff; }
+    body, html { width: 100%; height: 100%; overflow: hidden; background: #161B24; color: #fff; }
 
     .tab-page { position: absolute; top: 0; left: 0; right: 0; bottom: 58px; display: none; overflow-y: auto; }
     .tab-page.active { display: block; }
     #pageMap { overflow: hidden; }
-    #map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #1C212B; }
+    #map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #1D2430; }
     .maplibregl-ctrl-attrib, .maplibregl-ctrl-logo { display: none !important; }
 
     .gmap-search-wrap {
@@ -340,10 +341,7 @@ class MainActivity : AppCompatActivity() {
       width: 32px; height: 32px; font-size: 15px; font-weight: 900;
     }
 
-    /* QUICK SAVED PLACES + FUEL + SOS CHIPS */
-    .quick-chips-row {
-      display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
-    }
+    .quick-chips-row { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
     .quick-chips-row::-webkit-scrollbar { display: none; }
     .q-chip {
       background: #202124; border: 1px solid #3C4043; color: #E8EAED;
@@ -407,8 +405,29 @@ class MainActivity : AppCompatActivity() {
     }
     .gmap-fab.active { color: #8AB4F8; border-color: #8AB4F8; }
 
+    /* FLOATING GLASS CLOCK & DATE WIDGET OVER MAP (BOTTOM-LEFT) */
+    .map-clock-card {
+      position: absolute; left: 14px; bottom: 152px; z-index: 11;
+      background: rgba(18, 22, 30, 0.86);
+      backdrop-filter: blur(8px);
+      border: 1.5px solid rgba(0, 229, 255, 0.45);
+      border-radius: 16px;
+      padding: 7px 12px;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.65);
+      pointer-events: none;
+    }
+    .mc-time {
+      font-size: 20px; font-weight: 900; color: #FFFFFF; line-height: 1;
+      font-variant-numeric: tabular-nums; letter-spacing: -0.5px;
+    }
+    .mc-time span { color: #00E5FF; }
+    .mc-date {
+      font-size: 9.5px; font-weight: 800; color: #8AB4F8;
+      letter-spacing: 0.6px; margin-top: 3px; text-transform: uppercase;
+    }
+
     .gmap-speed-circle {
-      position: absolute; left: 14px; bottom: 86px; z-index: 11;
+      position: absolute; left: 14px; bottom: 84px; z-index: 11;
       width: 58px; height: 58px; border-radius: 50%;
       background: #202124; border: 3.5px solid #E8EAED;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -502,7 +521,7 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
 
-  <!-- TAB 1: GOOGLE MAPS REPLICA + SAVED PLACES + WAYPOINTS -->
+  <!-- TAB 1: MAP + LIVE CLOCK/DATE CARD -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
@@ -555,6 +574,12 @@ class MainActivity : AppCompatActivity() {
       <button class="gmap-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Tilt">🧭</button>
       <button class="gmap-fab active" id="followBtn" onclick="recenterCamera()" title="Re-center">🎯</button>
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
+    </div>
+
+    <!-- LIVE CLOCK & DATE CARD OVER MAP -->
+    <div class="map-clock-card">
+      <div class="mc-time" id="mapClockTime">--<span>:</span>--</div>
+      <div class="mc-date" id="mapClockDate">TUE 01 DEC</div>
     </div>
 
     <div class="gmap-speed-circle" id="speedCircle">
@@ -657,6 +682,16 @@ class MainActivity : AppCompatActivity() {
   <script>
     let curSpeedLimit = 80, curNightMode = 0, lastNightState = null;
 
+    function updateMapClock() {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      document.getElementById('mapClockTime').innerHTML = hh + '<span>:</span>' + mm;
+      document.getElementById('mapClockDate').innerText = now.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short' }).toUpperCase();
+    }
+    updateMapClock();
+    setInterval(updateMapClock, 1000);
+
     function switchTab(pageId, navId) {
       document.querySelectorAll('.tab-page').forEach(function(p) { p.classList.remove('active'); });
       document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.remove('active'); });
@@ -686,7 +721,6 @@ class MainActivity : AppCompatActivity() {
         setDestPin(p.lat, p.lon);
         AndroidBridge.routeToPin(p.lat, p.lon, slot + ': ' + p.label);
       } else {
-        // Save current GPS location to this slot if not set yet
         AndroidBridge.savePlace(slot, currentLat, currentLon, 'Saved ' + slot);
         alert('Saved current GPS location as ' + slot + '! Tap ' + slot + ' again anytime to route here.');
       }
@@ -704,15 +738,16 @@ class MainActivity : AppCompatActivity() {
       }).join('');
     }
 
+    // RELIABLE MULTI-PROVIDER MAP STYLES (STREET / DARK NAVIGATION / SATELLITE)
     const mapStyles = [
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
         version: 8,
-        sources: { base: { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], tileSize: 256 } },
+        sources: { base: { type: 'raster', tiles: ['https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256 } },
         layers: [{ id: 'base', type: 'raster', source: 'base' }]
       },
       {
