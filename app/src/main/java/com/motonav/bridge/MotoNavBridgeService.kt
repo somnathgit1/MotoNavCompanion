@@ -38,6 +38,7 @@ import kotlin.math.*
 class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
     companion object {
+        const val MAPPLS_STATIC_KEY = "jpmylbqmjyhdkmxzrkikzndehvmpdrdsjdqu"
         const val GOOGLE_ROUTES_API_KEY = "PASTE_YOUR_AIzaSy_KEY_HERE"
         const val FG_CHANNEL_ID = "motonav_live_ride"
         const val FG_NOTIF_ID = 7001
@@ -545,7 +546,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:6];node(around:5000,$liveLat,$liveLon)[\"amenity\"=\"fuel\"];out body 5;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2")
                     connectTimeout = 6000
                     readTimeout = 6000
                 }
@@ -782,14 +783,74 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
     }
 
+    private fun resolveMapplsEloc(eLoc: String): Pair<Double, Double>? {
+        if (eLoc.isBlank() || MAPPLS_STATIC_KEY.startsWith("PASTE_")) return null
+        try {
+            val url = URL("https://explore.mappls.com/api/places/eloc/$eLoc?access_token=$MAPPLS_STATIC_KEY")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                setRequestProperty("Accept", "application/json")
+                connectTimeout = 4000
+                readTimeout = 4000
+            }
+            if (conn.responseCode == 200) {
+                val obj = JSONObject(conn.inputStream.bufferedReader().readText())
+                val lat = obj.optDouble("latitude", 0.0)
+                val lon = obj.optDouble("longitude", 0.0)
+                if (lat != 0.0 || lon != 0.0) return Pair(lat, lon)
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
     fun searchSuggestionsNative(query: String): String {
         val out = JSONArray()
         if (query.trim().length < 2) return "[]"
         val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+
+        // 1. Primary: Mappls Autosuggest using static key in access_token parameter
+        if (MAPPLS_STATIC_KEY.isNotBlank() && !MAPPLS_STATIC_KEY.startsWith("PASTE_")) {
+            try {
+                val url = URL("https://atlas.mappls.com/api/places/search/json?query=$encoded&location=$liveLat,$liveLon&tokenizeAddress=true&access_token=$MAPPLS_STATIC_KEY")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("Accept", "application/json")
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode == 200) {
+                    val locs = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("suggestedLocations") ?: JSONArray()
+                    for (i in 0 until min(5, locs.length())) {
+                        val item = locs.getJSONObject(i)
+                        var lat = item.optDouble("latitude", 0.0)
+                        var lon = item.optDouble("longitude", 0.0)
+                        val eLoc = item.optString("eLoc", "")
+                        if (lat == 0.0 && lon == 0.0 && eLoc.isNotEmpty()) {
+                            val resolved = resolveMapplsEloc(eLoc)
+                            if (resolved != null) {
+                                lat = resolved.first
+                                lon = resolved.second
+                            }
+                        }
+                        if (lat == 0.0 && lon == 0.0) continue
+                        val name = item.optString("placeName", "Location")
+                        val sub = item.optString("placeAddress", "")
+                        out.put(JSONObject().apply {
+                            put("name", name)
+                            put("sub", sub)
+                            put("lat", lat)
+                            put("lon", lon)
+                            if (eLoc.isNotEmpty()) put("eLoc", eLoc)
+                        })
+                    }
+                    if (out.length() > 0) return out.toString()
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 2. Automatic Fallback: Photon (OpenStreetMap)
         try {
             val photonUrl = URL("https://photon.komoot.io/api/?limit=5&lat=$liveLat&lon=$liveLon&q=$encoded")
             val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/4.2 (Android)")
                 connectTimeout = 5000
                 readTimeout = 5000
             }
@@ -813,30 +874,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 }
             }
         } catch (_: Exception) {}
-
-        if (out.length() == 0) {
-            try {
-                val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=5&q=$encoded")
-                val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                }
-                if (conn.responseCode == 200) {
-                    val arr = JSONArray(conn.inputStream.bufferedReader().readText())
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        val disp = obj.optString("display_name", "Location")
-                        out.put(JSONObject().apply {
-                            put("name", disp.substringBefore(","))
-                            put("sub", disp.substringAfter(",", "").trim().take(42))
-                            put("lat", obj.getDouble("lat"))
-                            put("lon", obj.getDouble("lon"))
-                        })
-                    }
-                }
-            } catch (_: Exception) {}
-        }
         return out.toString()
     }
 
@@ -872,16 +909,112 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         return null
     }
 
+    private fun fetchMapplsBikingRoute(
+        sLat: Double, sLon: Double, fromLabel: String, toLabel: String, autoResumeActive: Boolean
+    ): Boolean {
+        if (MAPPLS_STATIC_KEY.isBlank() || MAPPLS_STATIC_KEY.startsWith("PASTE_")) return false
+        try {
+            val coordBuilder = StringBuilder("$sLon,$sLat")
+            for (wp in waypoints) {
+                coordBuilder.append(";${wp.lon},${wp.lat}")
+            }
+            val coordStr = coordBuilder.toString()
+            val urlStr = "https://apis.mappls.com/advancedmaps/v1/$MAPPLS_STATIC_KEY/route_adv/biking/$coordStr?geometries=polyline&steps=true&overview=full&alternatives=false"
+
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json")
+                connectTimeout = 8000
+                readTimeout = 8000
+            }
+            if (conn.responseCode != 200) return false
+
+            val resp = JSONObject(conn.inputStream.bufferedReader().readText())
+            val routes = resp.optJSONArray("routes") ?: return false
+            if (routes.length() == 0) return false
+
+            val route0 = routes.getJSONObject(0)
+            totalDurationSec = max(60.0, route0.optDouble("duration", 60.0))
+            totalRouteMeters = max(1.0, route0.optDouble("distance", 1.0))
+
+            val encodedPoly = route0.optString("geometry", "")
+            if (encodedPoly.isEmpty()) return false
+
+            val parsedCoords = decodeGooglePolyline(encodedPoly)
+            val leafletPoly = JSONArray()
+            for (pt in parsedCoords) leafletPoly.put(JSONArray().put(pt.first).put(pt.second))
+
+            val parsedSteps = mutableListOf<NavStep>()
+            val stepsUiArr = JSONArray()
+            val legs = route0.optJSONArray("legs")
+            if (legs != null) {
+                for (l in 0 until legs.length()) {
+                    val stepsArr = legs.getJSONObject(l).optJSONArray("steps") ?: JSONArray()
+                    for (i in 0 until stepsArr.length()) {
+                        val st = stepsArr.getJSONObject(i)
+                        val man = st.getJSONObject("maneuver")
+                        val loc = man.getJSONArray("location")
+                        val type = man.optString("type", "turn")
+                        val mod = man.optString("modifier", "straight")
+                        val stepDist = st.optDouble("distance", 0.0)
+                        val road = st.optString("name", "").ifEmpty { toLabel }
+                        parsedSteps.add(NavStep(loc.getDouble(1), loc.getDouble(0), "$type $mod", road, mod, stepDist))
+
+                        stepsUiArr.put(JSONObject().apply {
+                            put("dir", mod.replaceFirstChar { it.uppercase() })
+                            put("road", road)
+                            put("dist", if (stepDist >= 1000) String.format(Locale.US, "%.1f km", stepDist / 1000.0) else "${stepDist.roundToInt()} m")
+                        })
+                    }
+                }
+            }
+
+            routeCoords = parsedCoords
+            routeSteps = parsedSteps
+            activeRoutePolylineJson = leafletPoly.toString()
+            stepsListJson = stepsUiArr.toString()
+            lastGeoStreamLat = 0.0
+            lastGeoStreamLon = 0.0
+
+            val kmStr = String.format(Locale.US, "%.1f", totalRouteMeters / 1000.0)
+            val mins = max(1, (totalDurationSec / 60.0).roundToInt())
+            val viaTxt = if (waypoints.size > 1) " (${waypoints.size - 1} stop)" else ""
+            routeSummaryTitle = "$fromLabel → $toLabel$viaTxt"
+            etaSummary = "$mins min • $kmStr km"
+
+            if (autoResumeActive) {
+                isRoutePreview = false
+                isRouteActive = true
+                lastRerouteTimestampMs = SystemClock.elapsedRealtime()
+                updateBuiltInRouteProgress()
+            } else {
+                isRouteActive = false
+                isRoutePreview = true
+                navStatusText = "Mappls Bike • $etaSummary"
+            }
+            return true
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
     private fun recomputeMultiWaypointRoute(sLat: Double, sLon: Double, fromLabel: String, autoResumeActive: Boolean) {
         if (waypoints.isEmpty()) return
         val finalWp = waypoints.last()
 
+        // 1. Primary: Mappls Two-Wheeler (biking) Route Adv API
+        if (fetchMapplsBikingRoute(sLat, sLon, fromLabel, finalWp.label, autoResumeActive)) {
+            return
+        }
+
+        // 2. Optional: Google Routes TWO_WHEELER if configured
         if (waypoints.size == 1 && GOOGLE_ROUTES_API_KEY.startsWith("AIza")) {
             if (fetchGoogleTwoWheelerRoute(sLat, sLon, finalWp.lat, finalWp.lon, fromLabel, finalWp.label, autoResumeActive)) {
                 return
             }
         }
 
+        // 3. Automatic Fallback: OSRM
         val coordBuilder = StringBuilder("$sLon,$sLat")
         for (wp in waypoints) {
             coordBuilder.append(";${wp.lon},${wp.lat}")
@@ -898,7 +1031,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         for (endpoint in urlsToTry) {
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2 (Android)")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
@@ -1261,7 +1394,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
