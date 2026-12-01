@@ -30,6 +30,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.*
 
@@ -47,10 +48,13 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         val TX_UUID: UUID      = UUID.fromString("7b6a0003-7a5d-4f2a-9b1d-2f4a6c8e0001")
         val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        var statusText: String = "Scanning..."
+        var statusText: String = "Tap Scan to find ESP32"
         var navStatusText: String = "Ready — Search or Tap Map"
         var lastSentJson: String = "None"
         var instance: MotoNavBridgeService? = null
+
+        val discoveredDevices = ConcurrentHashMap<String, JSONObject>()
+        var connectedDeviceAddress: String = ""
 
         var liveLat: Double = 22.5726
         var liveLon: Double = 88.3639
@@ -178,7 +182,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
         registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
         startGpsTracking()
-        startBleScan()
+        startBleScan(clearOld = false)
         startHeartbeatLoop()
         fetchLiveWeatherIfNeeded(true)
     }
@@ -186,7 +190,6 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForegroundNotification()
         startGpsTracking()
-        startBleScan()
         return START_STICKY
     }
 
@@ -542,7 +545,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:6];node(around:5000,$liveLat,$liveLon)[\"amenity\"=\"fuel\"];out body 5;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.0")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1")
                     connectTimeout = 6000
                     readTimeout = 6000
                 }
@@ -786,7 +789,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val photonUrl = URL("https://photon.komoot.io/api/?limit=5&lat=$liveLat&lon=$liveLon&q=$encoded")
             val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/4.0 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
                 connectTimeout = 5000
                 readTimeout = 5000
             }
@@ -815,7 +818,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             try {
                 val nomUrl = URL("https://nominatim.openstreetmap.org/search?format=json&limit=5&q=$encoded")
                 val conn = (nomUrl.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.0 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
                     connectTimeout = 5000
                     readTimeout = 5000
                 }
@@ -895,7 +898,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         for (endpoint in urlsToTry) {
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.0 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1 (Android)")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
@@ -1258,7 +1261,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.0")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.1")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
@@ -1344,40 +1347,97 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         } catch (_: Exception) {}
     }
 
-    fun startBleScan() {
-        if (isScanning || rxCharacteristic != null) return
-        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return
+    fun startBleScan(clearOld: Boolean = false) {
+        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null || !adapter.isEnabled) {
+            statusText = "Phone Bluetooth is OFF"
+            return
+        }
         val scanner = adapter.bluetoothLeScanner ?: return
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
+        if (clearOld) discoveredDevices.clear()
+        if (isScanning) {
+            try { scanner.stopScan(scanCallback) } catch (_: Exception) {}
+        }
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         isScanning = true
-        statusText = "Scanning..."
+        statusText = "Scanning nearby devices..."
         refreshForegroundNotification()
-        scanner.startScan(listOf(filter), settings, scanCallback)
+        scanner.startScan(null, settings, scanCallback)
+
+        handler.postDelayed({
+            if (isScanning) {
+                isScanning = false
+                try { scanner.stopScan(scanCallback) } catch (_: Exception) {}
+                if (rxCharacteristic == null) {
+                    statusText = if (discoveredDevices.isEmpty()) "No ESP32 found — Check BT ON" else "Tap a device below to connect"
+                }
+            }
+        }, 10000L)
+    }
+
+    fun connectToDeviceAddress(address: String) {
+        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return
+        if (isScanning) {
+            isScanning = false
+            try { adapter.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
+        }
+        try { bluetoothGatt?.close() } catch (_: Exception) {}
+        rxCharacteristic = null
+        connectedDeviceAddress = address
+        statusText = "Connecting to $address..."
+        refreshForegroundNotification()
+        val device = adapter.getRemoteDevice(address)
+        bluetoothGatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.connectGatt(this, false, gattCallback)
+        }
+    }
+
+    fun disconnectBleDevice() {
+        try {
+            bluetoothGatt?.disconnect()
+            bluetoothGatt?.close()
+        } catch (_: Exception) {}
+        bluetoothGatt = null
+        rxCharacteristic = null
+        connectedDeviceAddress = ""
+        statusText = "Disconnected"
+        refreshForegroundNotification()
     }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (!isScanning) return
-            isScanning = false
-            val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
-            adapter?.bluetoothLeScanner?.stopScan(this)
-            statusText = "Connecting..."
-            refreshForegroundNotification()
-            bluetoothGatt = result.device.connectGatt(this@MotoNavBridgeService, false, gattCallback)
+            val dev = result.device ?: return
+            val addr = dev.address ?: return
+            val advName = result.scanRecord?.deviceName ?: dev.name ?: ""
+            val hasService = result.scanRecord?.serviceUuids?.any { it.uuid == SERVICE_UUID } == true
+
+            if (advName.isBlank() && !hasService) return
+            val displayName = advName.ifBlank { "ESP32 HUD" }
+            val isMotoNav = displayName.contains("MotoNav", ignoreCase = true) ||
+                            displayName.contains("ESP32", ignoreCase = true) || hasService
+
+            discoveredDevices[addr] = JSONObject().apply {
+                put("name", displayName)
+                put("address", addr)
+                put("rssi", result.rssi)
+                put("isMotoNav", isMotoNav)
+            }
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                statusText = "Discovering HUD services..."
                 gatt.requestMtu(512)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 rxCharacteristic = null
                 isWriting = false
+                connectedDeviceAddress = ""
                 statusText = "Disconnected"
                 refreshForegroundNotification()
-                handler.postDelayed({ startBleScan() }, 2000L)
             }
         }
 

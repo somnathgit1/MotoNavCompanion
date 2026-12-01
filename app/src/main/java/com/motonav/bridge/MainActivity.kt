@@ -189,9 +189,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun reconnectBle() {
+        fun scanBleDevices() {
             ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
-            MotoNavBridgeService.instance?.startBleScan()
+            MotoNavBridgeService.instance?.startBleScan(clearOld = true)
+        }
+
+        @JavascriptInterface
+        fun connectBleDevice(address: String) {
+            MotoNavBridgeService.instance?.connectToDeviceAddress(address)
+        }
+
+        @JavascriptInterface
+        fun disconnectBleDevice() {
+            MotoNavBridgeService.instance?.disconnectBleDevice()
         }
     }
 
@@ -240,6 +250,8 @@ class MainActivity : AppCompatActivity() {
 
                     val payload = JSONObject().apply {
                         put("ble", MotoNavBridgeService.statusText)
+                        put("bleDevices", JSONArray(MotoNavBridgeService.discoveredDevices.values).toString())
+                        put("connectedAddr", MotoNavBridgeService.connectedDeviceAddress)
                         put("lastJson", MotoNavBridgeService.lastSentJson)
                         put("navStatus", MotoNavBridgeService.navStatusText)
                         put("routeTitle", MotoNavBridgeService.routeSummaryTitle)
@@ -667,13 +679,23 @@ class MainActivity : AppCompatActivity() {
     <div id="rideHistoryList"><div style="color:#9AA0A6; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
-  <!-- TAB 3: ROUND HUD SKINS, CLOCK FORMAT, SERVICE INTERVALS & SETTINGS -->
+  <!-- TAB 3: BLUETOOTH DEVICE SCANNER, ROUND HUD SKINS & SERVICE SETUP -->
   <div id="pageHud" class="tab-page pad-page">
-    <div class="page-title">ESP32 Round HUD & Bike Setup</div>
+    <div class="page-title">ESP32 Round HUD & Pairing</div>
+
+    <!-- BLUETOOTH DEVICE SCANNER & PAIR LIST -->
     <div class="setup-card">
-      <div style="font-size:12px; color:#9AA0A6;">Bluetooth Link & Weather</div>
-      <div style="font-size:17px; font-weight:900; color:#81C995; margin-top:3px;" id="hudBleText">Scanning...</div>
-      <div style="font-size:12px; color:#FFD600; margin-top:4px;" id="hudMediaText">Media: None</div>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <div>
+          <div style="font-size:13px; font-weight:900; color:#E8EAED;">Bluetooth HUD Pairing</div>
+          <div style="font-size:11px; color:#81C995;" id="hudBleText">Tap Scan to find ESP32</div>
+        </div>
+        <button class="gmap-go-btn" onclick="AndroidBridge.scanBleDevices()">🔍 Scan</button>
+      </div>
+      <div id="bleDeviceList" style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
+        <div style="font-size:11px; color:#9AA0A6;">Turn Bluetooth ON on ESP32 HUD, then tap Scan.</div>
+      </div>
+      <div style="font-size:11px; color:#FFD600; margin-top:8px;" id="hudMediaText">Media: None</div>
       <div class="json-box" id="hudLastJson">Last Packet: None</div>
     </div>
 
@@ -729,10 +751,9 @@ class MainActivity : AppCompatActivity() {
       <button class="full-btn blue" style="text-align:center; margin-top:4px; margin-bottom:0;" onclick="applyServiceDetails()">Save & Sync Service to HUD</button>
     </div>
 
-    <button class="full-btn blue" onclick="AndroidBridge.reconnectBle()">1. Connect / Reconnect to MotoNav-Bridge</button>
-    <button class="full-btn" onclick="AndroidBridge.grantPermissions()">2. Grant GPS, Bluetooth & Call Permissions</button>
-    <button class="full-btn" onclick="AndroidBridge.openNotificationAccess()">3. Enable WhatsApp & Media Notification Access</button>
-    <button class="full-btn" onclick="AndroidBridge.shareSosWhatsApp()">4. Share Live GPS Location via WhatsApp</button>
+    <button class="full-btn" onclick="AndroidBridge.grantPermissions()">1. Grant GPS, Bluetooth & Call Permissions</button>
+    <button class="full-btn" onclick="AndroidBridge.openNotificationAccess()">2. Enable WhatsApp & Media Notification Access</button>
+    <button class="full-btn" onclick="AndroidBridge.shareSosWhatsApp()">3. Share Live GPS Location via WhatsApp</button>
   </div>
 
   <div class="bottom-nav">
@@ -1060,6 +1081,28 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('hudBleText').innerText = d.ble + ' • Weather: ' + (d.weather || '--');
       document.getElementById('hudMediaText').innerText = d.media ? ('Playing: ' + d.media) : 'Media: None';
       document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
+
+      if (d.bleDevices) {
+        try {
+          const devs = JSON.parse(d.bleDevices);
+          devs.sort(function(a, b) { return (b.isMotoNav ? 1 : 0) - (a.isMotoNav ? 1 : 0) || (b.rssi - a.rssi); });
+          const box = document.getElementById('bleDeviceList');
+          if (devs.length === 0) {
+            box.innerHTML = '<div style="font-size:11px; color:#9AA0A6;">No devices found yet. Ensure BT is ON on ESP32 and tap Scan.</div>';
+          } else {
+            box.innerHTML = devs.map(function(dev) {
+              const isConn = (d.connectedAddr === dev.address);
+              const badge = dev.isMotoNav ? '🏍️ ' : '📶 ';
+              const btnHtml = isConn
+                ? '<button class="btn-exit-nav" style="padding:6px 10px;font-size:11px;" onclick="AndroidBridge.disconnectBleDevice()">Disconnect</button>'
+                : '<button class="btn-start-nav" style="padding:6px 12px;font-size:11px;margin:0;" onclick="AndroidBridge.connectBleDevice(\'' + dev.address + '\')">Connect</button>';
+              return '<div style="background:#303134;border:1px solid ' + (dev.isMotoNav ? '#00E5FF' : '#4A4D51') + ';border-radius:12px;padding:9px 11px;display:flex;justify-content:space-between;align-items:center;">' +
+                '<div><div style="font-size:13px;font-weight:800;color:#FFF;">' + badge + dev.name + '</div>' +
+                '<div style="font-size:10px;color:#9AA0A6;">' + dev.address + ' • Signal ' + dev.rssi + ' dBm</div></div>' + btnHtml + '</div>';
+            }).join('');
+          }
+        } catch (e) {}
+      }
 
       if (lastNightState !== d.night && styleIdx !== 2) {
         lastNightState = d.night;
