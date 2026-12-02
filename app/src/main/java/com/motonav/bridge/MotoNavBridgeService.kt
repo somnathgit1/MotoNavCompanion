@@ -38,7 +38,7 @@ import kotlin.math.*
 class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
     companion object {
-        const val MAPPLS_STATIC_KEY = "jpmylbqmjyhdkmxzrkikzndehvmpdrdsjdqu"
+        const val MAPPLS_STATIC_KEY = "PASTE_YOUR_MAPPLS_STATIC_KEY_HERE"
         const val GOOGLE_ROUTES_API_KEY = "PASTE_YOUR_AIzaSy_KEY_HERE"
         const val FG_CHANNEL_ID = "motonav_live_ride"
         const val FG_NOTIF_ID = 7001
@@ -56,6 +56,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
         val discoveredDevices = ConcurrentHashMap<String, JSONObject>()
         var connectedDeviceAddress: String = ""
+        var savedBleAddress: String = ""
 
         var liveLat: Double = 22.5726
         var liveLon: Double = 88.3639
@@ -94,6 +95,9 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         var nextTurnBanner: String = ""
         var etaSummary: String = ""
         var routeSummaryTitle: String = ""
+        var selectedPinLat: Double = 0.0
+        var selectedPinLon: Double = 0.0
+        var selectedPinLabel: String = ""
     }
 
     data class Waypoint(val lat: Double, val lon: Double, val label: String)
@@ -112,9 +116,11 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private var bluetoothGatt: BluetoothGatt? = null
     private var rxCharacteristic: BluetoothGattCharacteristic? = null
     private var isScanning = false
+    private var userManuallyDisconnected = false
     private var prevLat = 0.0
     private var prevLon = 0.0
     private var lastIncomingNumber = ""
+    private var lastIncomingCallerName = "Incoming Call"
     private var lastWeatherFetchMs = 0L
 
     private val waypoints = mutableListOf<Waypoint>()
@@ -126,6 +132,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private var totalRouteMeters = 1.0
 
     private var isRerouting = false
+    private var offRouteStreak = 0
     private var lastRerouteTimestampMs = 0L
     private var lastGeoStreamLat = 0.0
     private var lastGeoStreamLon = 0.0
@@ -149,19 +156,30 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     @Suppress("DEPRECATION")
                     val rawNum = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER) ?: ""
                     if (rawNum.isNotBlank()) lastIncomingNumber = rawNum
-                    val callerName = resolveContactName(rawNum)
-                    speakText("Incoming call from $callerName")
+                    lastIncomingCallerName = resolveContactName(lastIncomingNumber)
+                    speakText("Incoming call from $lastIncomingCallerName")
                     sendJson(JSONObject().apply {
                         put("type", "call")
                         put("ringing", true)
-                        put("caller", callerName)
+                        put("inCall", false)
+                        put("caller", lastIncomingCallerName)
                     })
                 }
-                TelephonyManager.EXTRA_STATE_OFFHOOK,
+                TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                    sendJson(JSONObject().apply {
+                        put("type", "call")
+                        put("ringing", true)
+                        put("inCall", true)
+                        put("caller", lastIncomingCallerName)
+                    })
+                }
                 TelephonyManager.EXTRA_STATE_IDLE -> {
+                    lastIncomingNumber = ""
+                    lastIncomingCallerName = "Incoming Call"
                     sendJson(JSONObject().apply {
                         put("type", "call")
                         put("ringing", false)
+                        put("inCall", false)
                     })
                 }
             }
@@ -183,7 +201,14 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
         registerReceiver(callReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
         startGpsTracking()
-        startBleScan(clearOld = false)
+
+        if (savedBleAddress.isNotEmpty()) {
+            statusText = "Auto-connecting saved HUD..."
+            handler.postDelayed({ connectToDeviceAddress(savedBleAddress) }, 600L)
+        } else {
+            startBleScan(clearOld = false)
+        }
+
         startHeartbeatLoop()
         fetchLiveWeatherIfNeeded(true)
     }
@@ -191,6 +216,9 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureForegroundNotification()
         startGpsTracking()
+        if (rxCharacteristic == null && savedBleAddress.isNotEmpty() && !userManuallyDisconnected) {
+            connectToDeviceAddress(savedBleAddress)
+        }
         return START_STICKY
     }
 
@@ -215,6 +243,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         oilDoneKm = sp.getFloat("oilDone", 550f).toDouble()
         filterIntervalKm = sp.getInt("filterInt", 6000)
         filterDoneKm = sp.getFloat("filterDone", 600f).toDouble()
+        savedBleAddress = sp.getString("saved_ble_addr", "") ?: ""
     }
 
     fun saveSettings(limit: Int, nightMode: Int, is24h: Boolean, skinIdx: Int) {
@@ -387,6 +416,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         if (routeCoords.isEmpty()) return
         isRoutePreview = false
         isRouteActive = true
+        offRouteStreak = 0
         lastGeoStreamLat = 0.0
         lastGeoStreamLon = 0.0
         lastRerouteTimestampMs = SystemClock.elapsedRealtime()
@@ -406,6 +436,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         isRouteActive = false
         isRoutePreview = false
         isRerouting = false
+        offRouteStreak = 0
         waypoints.clear()
         routeCoords.clear()
         routeSteps.clear()
@@ -540,51 +571,86 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     fun findNearestPetrolPump(autoStart: Boolean = false) {
-        navStatusText = "Searching nearby petrol pumps..."
-        netExecutor.execute {
-            try {
-                val query = "[out:json][timeout:6];node(around:5000,$liveLat,$liveLon)[\"amenity\"=\"fuel\"];out body 5;"
-                val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2")
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                }
-                val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
-                var bestLat = 0.0
-                var bestLon = 0.0
-                var bestName = "Petrol Pump"
-                var bestDist = Double.MAX_VALUE
+        findNearestPoi("petrol pump", "fuel", "Petrol Pump", autoStart)
+    }
 
-                for (i in 0 until elements.length()) {
-                    val el = elements.getJSONObject(i)
-                    val pLat = el.optDouble("lat", 0.0)
-                    val pLon = el.optDouble("lon", 0.0)
-                    if (pLat == 0.0) continue
+    fun findNearestAtm(autoStart: Boolean = false) {
+        findNearestPoi("atm", "atm", "ATM", autoStart)
+    }
+
+    private fun findNearestPoi(mapplsQuery: String, osmAmenity: String, defaultLabel: String, autoStart: Boolean) {
+        navStatusText = "Searching nearby $defaultLabel..."
+        netExecutor.execute {
+            var bestLat = 0.0
+            var bestLon = 0.0
+            var bestName = defaultLabel
+            var bestDist = Double.MAX_VALUE
+
+            // 1. Try Mappls Autosuggest near live GPS
+            try {
+                val arr = JSONArray(searchSuggestionsNative(mapplsQuery))
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    val pLat = item.optDouble("lat", 0.0)
+                    val pLon = item.optDouble("lon", 0.0)
+                    if (pLat == 0.0 && pLon == 0.0) continue
                     val d = haversineMeters(liveLat, liveLon, pLat, pLon)
-                    if (d < bestDist) {
+                    if (d < bestDist && d <= 15000.0) {
                         bestDist = d
                         bestLat = pLat
                         bestLon = pLon
-                        val tags = el.optJSONObject("tags")
-                        bestName = tags?.optString("name", "")?.ifEmpty { tags.optString("brand", "Petrol Pump") } ?: "Petrol Pump"
+                        bestName = item.optString("name", defaultLabel).ifEmpty { defaultLabel }
                     }
                 }
-                if (bestDist == Double.MAX_VALUE) {
-                    navStatusText = "No petrol pump within 5 km"
-                    return@execute
-                }
-                val label = "$bestName (${(bestDist / 1000.0).let { String.format(Locale.US, "%.1f km", it) }})"
-                if (waypoints.isNotEmpty()) {
-                    waypoints.add(0, Waypoint(bestLat, bestLon, label))
-                } else {
-                    waypoints.add(Waypoint(bestLat, bestLon, label))
-                }
-                syncWaypointsJson()
-                recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = autoStart || isRouteActive)
-            } catch (_: Exception) {
-                navStatusText = "Fuel search offline"
+            } catch (_: Exception) {}
+
+            // 2. Fallback to Overpass OSM nodes/ways within 6 km
+            if (bestDist == Double.MAX_VALUE) {
+                try {
+                    val query = "[out:json][timeout:8];(node(around:6000,$liveLat,$liveLon)[\"amenity\"=\"$osmAmenity\"];way(around:6000,$liveLat,$liveLon)[\"amenity\"=\"$osmAmenity\"];);out center 8;"
+                    val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "MotoNavCompanion/4.3")
+                        connectTimeout = 7000
+                        readTimeout = 7000
+                    }
+                    val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
+                    for (i in 0 until elements.length()) {
+                        val el = elements.getJSONObject(i)
+                        val center = el.optJSONObject("center")
+                        val pLat = if (center != null) center.optDouble("lat", 0.0) else el.optDouble("lat", 0.0)
+                        val pLon = if (center != null) center.optDouble("lon", 0.0) else el.optDouble("lon", 0.0)
+                        if (pLat == 0.0 && pLon == 0.0) continue
+                        val d = haversineMeters(liveLat, liveLon, pLat, pLon)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestLat = pLat
+                            bestLon = pLon
+                            val tags = el.optJSONObject("tags")
+                            bestName = tags?.optString("name", "")?.ifEmpty { tags.optString("brand", defaultLabel) } ?: defaultLabel
+                        }
+                    }
+                } catch (_: Exception) {}
             }
+
+            if (bestDist == Double.MAX_VALUE) {
+                navStatusText = "No $defaultLabel found nearby"
+                return@execute
+            }
+
+            val label = "$bestName (${String.format(Locale.US, "%.1f km", bestDist / 1000.0)})"
+            selectedPinLat = bestLat
+            selectedPinLon = bestLon
+            selectedPinLabel = label
+
+            if (waypoints.isNotEmpty() && isRouteActive) {
+                waypoints.add(0, Waypoint(bestLat, bestLon, label))
+            } else {
+                waypoints.clear()
+                waypoints.add(Waypoint(bestLat, bestLon, label))
+            }
+            syncWaypointsJson()
+            recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = autoStart || isRouteActive)
         }
     }
 
@@ -630,6 +696,9 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             } else if (cmd.contains("find_fuel")) {
                 speakText("Starting route to nearest petrol pump")
                 findNearestPetrolPump(autoStart = true)
+            } else if (cmd.contains("find_atm")) {
+                speakText("Starting route to nearest ATM")
+                findNearestAtm(autoStart = true)
             } else if (cmd.contains("skip_stop")) {
                 skipNextWaypoint()
             } else if (cmd.contains("go_home")) {
@@ -680,10 +749,11 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private fun startGpsTracking() {
         try {
             val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            for (p in listOf(LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-                if (lm.allProviders.contains(p)) {
-                    lm.requestLocationUpdates(p, 800L, 0.5f, this)
-                }
+            if (lm.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 800L, 1.0f, this)
+            }
+            if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2500L, 5.0f, this)
             }
             val lastKnown = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
                 ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
@@ -697,11 +767,27 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         } catch (_: Exception) {}
     }
 
-    override fun onLocationChanged(location: Location) {
-        val prevLoc = Location("").apply { latitude = prevLat; longitude = prevLon }
-        val movedMeters = if (hasRealGps) prevLoc.distanceTo(location) else 0f
+    private fun smoothBearing(currentDeg: Float, targetDeg: Float, alpha: Float): Float {
+        val diff = ((targetDeg - currentDeg + 540f) % 360f) - 180f
+        return (currentDeg + diff * alpha + 360f) % 360f
+    }
 
-        if (movedMeters in 1.5f..500f) {
+    override fun onLocationChanged(location: Location) {
+        val acc = if (location.hasAccuracy()) location.accuracy else 999f
+        liveAccuracyMeters = acc.roundToInt()
+
+        // Reject noisy indoor/cell-tower fixes so stationary drift never adds trip/service km
+        if (acc > 30f) return
+
+        val rawSpeedMps = if (location.hasSpeed()) location.speed else 0f
+        liveSpeedKmh = if (rawSpeedMps >= 0.8f) (rawSpeedMps * 3.6f).roundToInt() else 0
+        if (liveSpeedKmh > maxSpeedKmh) maxSpeedKmh = liveSpeedKmh
+
+        val prevLoc = Location("").apply { latitude = prevLat; longitude = prevLon }
+        val movedMeters = if (hasRealGps && prevLat != 0.0) prevLoc.distanceTo(location) else 0f
+
+        // Only count real movement (speed >= 3.6 km/h and displacement 2.5m..250m)
+        if (hasRealGps && rawSpeedMps >= 1.0f && movedMeters in 2.5f..250f && acc <= 25f) {
             tripDistanceMeters += movedMeters
             val stepKm = movedMeters / 1000.0
             chainDoneKm += stepKm
@@ -709,23 +795,27 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             filterDoneKm += stepKm
             persistServiceCounters()
 
-            liveBearing = (prevLoc.bearingTo(location) + 360f) % 360f
+            val targetBearing = if (location.hasBearing() && location.bearing != 0f) {
+                location.bearing
+            } else {
+                (prevLoc.bearingTo(location) + 360f) % 360f
+            }
+            liveBearing = smoothBearing(liveBearing, targetBearing, 0.35f)
+
             prevLat = location.latitude
             prevLon = location.longitude
             if (isRouteActive) {
                 recordedTrack.add(Triple(location.latitude, location.longitude, System.currentTimeMillis()))
             }
-        } else if (location.hasBearing() && location.bearing != 0f) {
-            liveBearing = location.bearing
+        } else if (!hasRealGps) {
+            prevLat = location.latitude
+            prevLon = location.longitude
         }
 
         liveLat = location.latitude
         liveLon = location.longitude
         liveAltMeters = if (location.hasAltitude()) location.altitude.roundToInt() else 0
-        liveAccuracyMeters = if (location.hasAccuracy()) location.accuracy.roundToInt() else 0
         hasRealGps = true
-        liveSpeedKmh = if (location.hasSpeed()) (location.speed * 3.6f).toInt() else 0
-        if (liveSpeedKmh > maxSpeedKmh) maxSpeedKmh = liveSpeedKmh
 
         fetchLiveWeatherIfNeeded(false)
         if (isRouteActive) {
@@ -734,9 +824,13 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     fun routeToCoordinates(targetLat: Double, targetLon: Double, label: String, autoStart: Boolean = false) {
+        selectedPinLat = targetLat
+        selectedPinLon = targetLon
+        selectedPinLabel = label
         waypoints.clear()
         waypoints.add(Waypoint(targetLat, targetLon, label))
         syncWaypointsJson()
+        offRouteStreak = 0
         navStatusText = "Calculating route..."
         netExecutor.execute {
             recomputeMultiWaypointRoute(liveLat, liveLon, "My Location", autoResumeActive = autoStart)
@@ -773,9 +867,13 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     return@execute
                 }
 
+                selectedPinLat = toPlace.first
+                selectedPinLon = toPlace.second
+                selectedPinLabel = toPlace.third
                 waypoints.clear()
                 waypoints.add(Waypoint(toPlace.first, toPlace.second, toPlace.third))
                 syncWaypointsJson()
+                offRouteStreak = 0
                 recomputeMultiWaypointRoute(startLat, startLon, startName, autoResumeActive = false)
             } catch (e: Exception) {
                 navStatusText = "Search error: ${e.message?.take(22)}"
@@ -850,7 +948,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         try {
             val photonUrl = URL("https://photon.komoot.io/api/?limit=5&lat=$liveLat&lon=$liveLon&q=$encoded")
             val conn = (photonUrl.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "MotoNavCompanion/4.2 (Android)")
+                setRequestProperty("User-Agent", "MotoNavCompanion/4.3 (Android)")
                 connectTimeout = 5000
                 readTimeout = 5000
             }
@@ -880,9 +978,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private fun triggerAutoReroute() {
         if (isRerouting || waypoints.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastRerouteTimestampMs < 12000L) return
+        if (now - lastRerouteTimestampMs < 20000L) return
 
         isRerouting = true
+        offRouteStreak = 0
         lastRerouteTimestampMs = now
         nextTurnBanner = "Rerouting..."
         navStatusText = "Recalculating route..."
@@ -975,6 +1074,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             stepsListJson = stepsUiArr.toString()
             lastGeoStreamLat = 0.0
             lastGeoStreamLon = 0.0
+            offRouteStreak = 0
 
             val kmStr = String.format(Locale.US, "%.1f", totalRouteMeters / 1000.0)
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
@@ -1031,7 +1131,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         for (endpoint in urlsToTry) {
             try {
                 val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2 (Android)")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.3 (Android)")
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
@@ -1102,6 +1202,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             stepsListJson = stepsUiArr.toString()
             lastGeoStreamLat = 0.0
             lastGeoStreamLon = 0.0
+            offRouteStreak = 0
 
             val kmStr = String.format(Locale.US, "%.1f", totalDistM / 1000.0)
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
@@ -1188,6 +1289,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
             stepsListJson = stepsUiArr.toString()
             lastGeoStreamLat = 0.0
             lastGeoStreamLon = 0.0
+            offRouteStreak = 0
 
             val kmStr = String.format(Locale.US, "%.1f", distMeters / 1000.0)
             val mins = max(1, (totalDurationSec / 60.0).roundToInt())
@@ -1249,31 +1351,66 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         return 2 * r * asin(sqrt(a))
     }
 
+    private fun distanceToSegmentMeters(
+        pLat: Double, pLon: Double, aLat: Double, aLon: Double, bLat: Double, bLon: Double
+    ): Double {
+        val mPerLat = 111320.0
+        val mPerLon = 111320.0 * cos(Math.toRadians(pLat))
+        val ax = (aLon - pLon) * mPerLon
+        val ay = (aLat - pLat) * mPerLat
+        val bx = (bLon - pLon) * mPerLon
+        val by = (bLat - pLat) * mPerLat
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        val t = if (lenSq > 0.0) max(0.0, min(1.0, -(ax * dx + ay * dy) / lenSq)) else 0.0
+        val projX = ax + t * dx
+        val projY = ay + t * dy
+        return hypot(projX, projY)
+    }
+
     private fun updateBuiltInRouteProgress() {
         if (!isRouteActive || routeCoords.isEmpty() || waypoints.isEmpty()) return
 
         if (waypoints.size > 1) {
             val nextWp = waypoints[0]
-            if (haversineMeters(liveLat, liveLon, nextWp.lat, nextWp.lon) < 25.0) {
+            if (haversineMeters(liveLat, liveLon, nextWp.lat, nextWp.lon) < 30.0) {
                 waypoints.removeAt(0)
                 syncWaypointsJson()
                 speakText("Reached ${nextWp.label}. Continuing to ${waypoints.first().label}")
             }
         }
 
+        // Measure perpendicular distance to route segments rather than sparse vertices
         var closestIdx = 0
         var minDist = Double.MAX_VALUE
-        for (i in routeCoords.indices) {
-            val d = haversineMeters(liveLat, liveLon, routeCoords[i].first, routeCoords[i].second)
-            if (d < minDist) {
-                minDist = d
-                closestIdx = i
+        if (routeCoords.size == 1) {
+            minDist = haversineMeters(liveLat, liveLon, routeCoords[0].first, routeCoords[0].second)
+        } else {
+            for (i in 0 until routeCoords.size - 1) {
+                val d = distanceToSegmentMeters(
+                    liveLat, liveLon,
+                    routeCoords[i].first, routeCoords[i].second,
+                    routeCoords[i + 1].first, routeCoords[i + 1].second
+                )
+                if (d < minDist) {
+                    minDist = d
+                    closestIdx = i
+                }
             }
         }
 
-        if (hasRealGps && minDist > 35.0 && (liveAccuracyMeters in 1..40)) {
-            triggerAutoReroute()
-            return
+        // Require 3 consecutive off-route fixes (>85m) with good GPS accuracy before rerouting
+        if (hasRealGps && (liveAccuracyMeters in 1..25) && liveSpeedKmh >= 5) {
+            if (minDist > 85.0) {
+                offRouteStreak++
+                if (offRouteStreak >= 3) {
+                    triggerAutoReroute()
+                    return
+                }
+            } else {
+                offRouteStreak = 0
+            }
         }
 
         var nextStep: NavStep? = null
@@ -1394,7 +1531,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val query = "[out:json][timeout:5];way(around:200,$anchorLat,$anchorLon)[\"highway\"];out geom;"
                 val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/4.2")
+                    setRequestProperty("User-Agent", "MotoNavCompanion/4.3")
                     connectTimeout = 4500
                     readTimeout = 4500
                 }
@@ -1442,7 +1579,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     private fun startHeartbeatLoop() {
         handler.postDelayed(object : Runnable {
             override fun run() {
-                if (liveSpeedKmh > 2) movingTimeSeconds += 3L
+                if (liveSpeedKmh >= 4) movingTimeSeconds += 3L
+                if (rxCharacteristic == null && savedBleAddress.isNotEmpty() && !userManuallyDisconnected) {
+                    connectToDeviceAddress(savedBleAddress)
+                }
                 if (isRouteActive && hasRealGps) updateBuiltInRouteProgress()
                 pollActiveMediaSession()
                 val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
@@ -1509,17 +1649,29 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     fun connectToDeviceAddress(address: String) {
+        val cleanAddr = address.trim()
+        if (cleanAddr.isEmpty()) return
         val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter ?: return
+        if (!adapter.isEnabled) {
+            statusText = "Phone Bluetooth is OFF"
+            return
+        }
+        userManuallyDisconnected = false
+        savedBleAddress = cleanAddr
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString("saved_ble_addr", cleanAddr)
+            .apply()
+
         if (isScanning) {
             isScanning = false
             try { adapter.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) {}
         }
         try { bluetoothGatt?.close() } catch (_: Exception) {}
         rxCharacteristic = null
-        connectedDeviceAddress = address
-        statusText = "Connecting to $address..."
+        connectedDeviceAddress = cleanAddr
+        statusText = "Connecting to $cleanAddr..."
         refreshForegroundNotification()
-        val device = adapter.getRemoteDevice(address)
+        val device = adapter.getRemoteDevice(cleanAddr)
         bluetoothGatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } else {
@@ -1528,6 +1680,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     fun disconnectBleDevice() {
+        userManuallyDisconnected = true
         try {
             bluetoothGatt?.disconnect()
             bluetoothGatt?.close()
@@ -1535,8 +1688,17 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         bluetoothGatt = null
         rxCharacteristic = null
         connectedDeviceAddress = ""
-        statusText = "Disconnected"
+        statusText = "Disconnected (Saved)"
         refreshForegroundNotification()
+    }
+
+    fun forgetSavedBleDevice() {
+        savedBleAddress = ""
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .remove("saved_ble_addr")
+            .apply()
+        disconnectBleDevice()
+        statusText = "Saved HUD forgotten"
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -1557,6 +1719,10 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 put("rssi", result.rssi)
                 put("isMotoNav", isMotoNav)
             }
+
+            if (savedBleAddress.isNotEmpty() && addr.equals(savedBleAddress, ignoreCase = true) && rxCharacteristic == null && !userManuallyDisconnected) {
+                connectToDeviceAddress(addr)
+            }
         }
     }
 
@@ -1569,8 +1735,15 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 rxCharacteristic = null
                 isWriting = false
                 connectedDeviceAddress = ""
-                statusText = "Disconnected"
+                statusText = if (savedBleAddress.isNotEmpty() && !userManuallyDisconnected) "Reconnecting saved HUD..." else "Disconnected"
                 refreshForegroundNotification()
+                if (savedBleAddress.isNotEmpty() && !userManuallyDisconnected) {
+                    handler.postDelayed({
+                        if (rxCharacteristic == null && !userManuallyDisconnected) {
+                            connectToDeviceAddress(savedBleAddress)
+                        }
+                    }, 3000L)
+                }
             }
         }
 
@@ -1596,7 +1769,7 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                     }
                 }
             }
-            statusText = if (rxCharacteristic != null) "BLE Live" else "UUID Error"
+            statusText = if (rxCharacteristic != null) "BLE Live (Auto-Saved)" else "UUID Error"
             refreshForegroundNotification()
             handler.postDelayed({ sendConfigPacketToHud() }, 500L)
         }

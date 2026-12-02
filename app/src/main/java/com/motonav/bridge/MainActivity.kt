@@ -78,6 +78,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun findAtm() {
+            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            MotoNavBridgeService.instance?.findNearestAtm(autoStart = false)
+        }
+
+        @JavascriptInterface
         fun startNav() {
             MotoNavBridgeService.instance?.startActiveNavigation()
         }
@@ -118,6 +124,16 @@ class MainActivity : AppCompatActivity() {
                 if (raw.isNotEmpty()) res.put(slot, JSONObject(raw))
             }
             return res.toString()
+        }
+
+        @JavascriptInterface
+        fun getSelectedPin(): String {
+            val obj = JSONObject().apply {
+                put("lat", MotoNavBridgeService.selectedPinLat)
+                put("lon", MotoNavBridgeService.selectedPinLon)
+                put("label", MotoNavBridgeService.selectedPinLabel)
+            }
+            return obj.toString()
         }
 
         @JavascriptInterface
@@ -203,6 +219,11 @@ class MainActivity : AppCompatActivity() {
         fun disconnectBleDevice() {
             MotoNavBridgeService.instance?.disconnectBleDevice()
         }
+
+        @JavascriptInterface
+        fun forgetSavedBle() {
+            MotoNavBridgeService.instance?.forgetSavedBleDevice()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -252,6 +273,7 @@ class MainActivity : AppCompatActivity() {
                         put("ble", MotoNavBridgeService.statusText)
                         put("bleDevices", JSONArray(MotoNavBridgeService.discoveredDevices.values).toString())
                         put("connectedAddr", MotoNavBridgeService.connectedDeviceAddress)
+                        put("savedAddr", MotoNavBridgeService.savedBleAddress)
                         put("lastJson", MotoNavBridgeService.lastSentJson)
                         put("navStatus", MotoNavBridgeService.navStatusText)
                         put("routeTitle", MotoNavBridgeService.routeSummaryTitle)
@@ -381,6 +403,7 @@ class MainActivity : AppCompatActivity() {
       white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,0.45);
     }
     .q-chip.active { background: #1A3A5A; border-color: #38BDF8; color: #38BDF8; }
+    .q-chip.pin-home { background: #123524; border-color: #34A853; color: #81C995; }
     .q-chip.sos { background: #4A1515; border-color: #EA4335; color: #F28B82; }
 
     .from-to-card {
@@ -552,20 +575,21 @@ class MainActivity : AppCompatActivity() {
     .nav-item.active { color: #8AB4F8; }
     .nav-icon { font-size: 18px; }
 
-    .gmap-puck {
-      width: 34px; height: 34px; border-radius: 50%;
-      background: rgba(66, 133, 244, 0.25); display: flex; align-items: center; justify-content: center;
+    /* 3D DIRECTIONAL NAVIGATION ARROW POINTER */
+    .nav-3d-arrow {
+      width: 44px; height: 44px;
+      display: flex; align-items: center; justify-content: center;
+      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.85));
     }
-    .gmap-puck-inner {
-      width: 22px; height: 22px; border-radius: 50%; background: #4285F4;
-      border: 2.5px solid #FFFFFF; display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 2px 8px rgba(0,0,0,0.6);
+    .nav-3d-arrow svg {
+      width: 38px; height: 38px;
+      overflow: visible;
     }
   </style>
 </head>
 <body>
 
-  <!-- TAB 1: MAP + LIVE CLOCK/DATE/WEATHER CARD -->
+  <!-- TAB 1: 3D MAP + LIVE CLOCK/DATE/WEATHER CARD -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
@@ -591,10 +615,10 @@ class MainActivity : AppCompatActivity() {
       </div>
 
       <div class="quick-chips-row">
-        <button class="q-chip" onclick="useSavedPlace('Home')">🏠 Home</button>
-        <button class="q-chip" onclick="useSavedPlace('Work')">💼 Work</button>
-        <button class="q-chip" onclick="useSavedPlace('Garage')">🔧 Garage</button>
+        <button class="q-chip" id="homeRouteChip" onclick="goHomeLocation()">🏠 Home</button>
+        <button class="q-chip pin-home" onclick="setHomeLocation()">📌 Set Home</button>
         <button class="q-chip" onclick="AndroidBridge.findFuel()">⛽ Fuel</button>
+        <button class="q-chip" onclick="AndroidBridge.findAtm()">🏧 ATM</button>
         <button class="q-chip" onclick="AndroidBridge.importGpx()">📂 GPX</button>
         <button class="q-chip sos" onclick="AndroidBridge.shareSosWhatsApp()">🆘 SOS</button>
       </div>
@@ -620,7 +644,6 @@ class MainActivity : AppCompatActivity() {
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
     </div>
 
-    <!-- LIVE CLOCK, DATE & WEATHER CARD OVER MAP -->
     <div class="map-clock-card">
       <div class="mc-time" id="mapClockTime">--<span>:</span>--</div>
       <div class="mc-date" id="mapClockDate">TUE 01 DEC • 28°C</div>
@@ -685,14 +708,16 @@ class MainActivity : AppCompatActivity() {
     <div class="setup-card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
         <div>
-          <div style="font-size:13px; font-weight:900; color:#E8EAED;">Bluetooth HUD Pairing</div>
+          <div style="font-size:13px; font-weight:900; color:#E8EAED;">Bluetooth Auto-Connect HUD</div>
           <div style="font-size:11px; color:#81C995;" id="hudBleText">Tap Scan to find ESP32</div>
         </div>
         <button class="gmap-go-btn" onclick="AndroidBridge.scanBleDevices()">🔍 Scan</button>
       </div>
+      <div style="font-size:11px; color:#8AB4F8; margin-bottom:6px;" id="savedBleInfo">Saved HUD: None</div>
       <div id="bleDeviceList" style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
-        <div style="font-size:11px; color:#9AA0A6;">Turn Bluetooth ON on ESP32 HUD, then tap Scan.</div>
+        <div style="font-size:11px; color:#9AA0A6;">Pair once and MotoNav will auto-connect to your saved ESP32.</div>
       </div>
+      <button class="full-btn" style="margin-top:8px; margin-bottom:0; padding:8px 10px; font-size:11px; text-align:center; color:#F28B82;" onclick="AndroidBridge.forgetSavedBle()">Forget Saved Bluetooth Device</button>
       <div style="font-size:11px; color:#FFD600; margin-top:8px;" id="hudMediaText">Media: None</div>
       <div class="json-box" id="hudLastJson">Last Packet: None</div>
     </div>
@@ -836,15 +861,28 @@ class MainActivity : AppCompatActivity() {
       alert('Service intervals synced to your Round HUD!');
     }
 
-    function useSavedPlace(slot) {
+    function setHomeLocation() {
+      try {
+        const pin = JSON.parse(AndroidBridge.getSelectedPin() || '{}');
+        if (pin && pin.lat && pin.lon && (pin.lat !== 0 || pin.lon !== 0)) {
+          const lbl = pin.label || 'Home Pin';
+          AndroidBridge.savePlace('Home', pin.lat, pin.lon, lbl);
+          alert('Home saved to selected pin: ' + lbl);
+          return;
+        }
+      } catch (e) {}
+      AndroidBridge.savePlace('Home', currentLat, currentLon, 'Current GPS Home');
+      alert('Home saved to current GPS location (' + currentLat.toFixed(4) + ', ' + currentLon.toFixed(4) + ').');
+    }
+
+    function goHomeLocation() {
       const saved = JSON.parse(AndroidBridge.getSavedPlaces() || '{}');
-      if (saved[slot]) {
-        const p = saved[slot];
+      if (saved['Home']) {
+        const p = saved['Home'];
         setDestPin(p.lat, p.lon);
-        AndroidBridge.routeToPin(p.lat, p.lon, slot + ': ' + p.label);
+        AndroidBridge.routeToPin(p.lat, p.lon, 'Home: ' + p.label);
       } else {
-        AndroidBridge.savePlace(slot, currentLat, currentLon, 'Saved ' + slot);
-        alert('Saved current GPS location as ' + slot + '! Tap ' + slot + ' again anytime to route here.');
+        setHomeLocation();
       }
     }
 
@@ -889,8 +927,8 @@ class MainActivity : AppCompatActivity() {
       container: 'map',
       style: mapStyles[0],
       center: [88.3639, 22.5726],
-      zoom: 15.2,
-      pitch: 45,
+      zoom: 16.5,
+      pitch: 62,
       bearing: 0,
       transformRequest: function(url, resourceType) {
         if (hasOlaMapsKey && url && url.indexOf('api.olamaps.io') !== -1) {
@@ -918,7 +956,7 @@ class MainActivity : AppCompatActivity() {
           type: 'line',
           source: 'routeSrc',
           layout: { 'line-join': 'round', 'line-cap': 'round' },
-          paint: { 'line-color': '#174EA6', 'line-width': 12 }
+          paint: { 'line-color': '#0D3B82', 'line-width': 15 }
         });
       }
       if (!map.getLayer('routeCore')) {
@@ -927,7 +965,7 @@ class MainActivity : AppCompatActivity() {
           type: 'line',
           source: 'routeSrc',
           layout: { 'line-join': 'round', 'line-cap': 'round' },
-          paint: { 'line-color': '#4285F4', 'line-width': 7 }
+          paint: { 'line-color': '#4285F4', 'line-width': 9 }
         });
       }
       return true;
@@ -936,10 +974,15 @@ class MainActivity : AppCompatActivity() {
     map.on('load', ensureRouteLayers);
     map.on('style.load', ensureRouteLayers);
 
-    const puckEl = document.createElement('div');
-    puckEl.className = 'gmap-puck';
-    puckEl.innerHTML = '<div class="gmap-puck-inner"><svg width="14" height="14" viewBox="0 0 24 24"><polygon points="12,2 21,21 12,17 3,21" fill="#FFFFFF"/></svg></div>';
-    const riderMarker = new maplibregl.Marker({ element: puckEl, rotationAlignment: 'map' })
+    // 3D Navigation Arrow Marker (not a round dot)
+    const arrowEl = document.createElement('div');
+    arrowEl.className = 'nav-3d-arrow';
+    arrowEl.innerHTML =
+      '<svg viewBox="0 0 36 36">' +
+        '<polygon points="18,3 31,31 18,24 5,31" fill="#1A73E8" stroke="#FFFFFF" stroke-width="2.2" stroke-linejoin="round"/>' +
+        '<polygon points="18,6 27,27 18,22" fill="#669DF6" opacity="0.85"/>' +
+      '</svg>';
+    const riderMarker = new maplibregl.Marker({ element: arrowEl, rotationAlignment: 'map', pitchAlignment: 'map' })
       .setLngLat([88.3639, 22.5726])
       .addTo(map);
 
@@ -1032,7 +1075,7 @@ class MainActivity : AppCompatActivity() {
     function toggle3DTilt() {
       is3DTilt = !is3DTilt;
       document.getElementById('tiltBtn').classList.toggle('active', is3DTilt);
-      map.easeTo({ pitch: is3DTilt ? 55 : 0, bearing: is3DTilt ? currentBearing : 0, duration: 400 });
+      map.easeTo({ pitch: is3DTilt ? 62 : 0, bearing: is3DTilt ? currentBearing : 0, duration: 400 });
     }
 
     function recenterCamera() {
@@ -1040,8 +1083,8 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('followBtn').classList.add('active');
       map.easeTo({
         center: [currentLon, currentLat],
-        zoom: 16.0,
-        pitch: is3DTilt ? 55 : 0,
+        zoom: 17.2,
+        pitch: is3DTilt ? 62 : 0,
         bearing: is3DTilt ? currentBearing : 0,
         duration: 500
       });
@@ -1066,6 +1109,8 @@ class MainActivity : AppCompatActivity() {
       document.getElementById('statAvgSpd').innerText = d.avgSpeed + ' km/h';
       document.getElementById('statAlt').innerText = d.alt + ' m';
       document.getElementById('statGpsAcc').innerText = d.acc > 0 ? d.acc + ' m' : 'Searching';
+
+      document.getElementById('savedBleInfo').innerText = d.savedAddr ? ('Saved HUD: ' + d.savedAddr + ' (Auto-Connect ON)') : 'Saved HUD: None';
 
       if (d.weather) curWeatherStr = d.weather;
       curClock24h = Boolean(d.clock24h);
@@ -1100,16 +1145,17 @@ class MainActivity : AppCompatActivity() {
           devs.sort(function(a, b) { return (b.isMotoNav ? 1 : 0) - (a.isMotoNav ? 1 : 0) || (b.rssi - a.rssi); });
           const box = document.getElementById('bleDeviceList');
           if (devs.length === 0) {
-            box.innerHTML = '<div style="font-size:11px; color:#9AA0A6;">No devices found yet. Ensure BT is ON on ESP32 and tap Scan.</div>';
+            box.innerHTML = '<div style="font-size:11px; color:#9AA0A6;">' + (d.savedAddr ? ('Auto-reconnecting to ' + d.savedAddr + '...') : 'No devices found yet. Ensure BT is ON on ESP32 and tap Scan.') + '</div>';
           } else {
             box.innerHTML = devs.map(function(dev) {
               const isConn = (d.connectedAddr === dev.address);
+              const isSaved = (d.savedAddr && d.savedAddr.toLowerCase() === dev.address.toLowerCase());
               const badge = dev.isMotoNav ? '🏍️ ' : '📶 ';
               const btnHtml = isConn
                 ? '<button class="btn-exit-nav" style="padding:6px 10px;font-size:11px;" onclick="AndroidBridge.disconnectBleDevice()">Disconnect</button>'
                 : '<button class="btn-start-nav" style="padding:6px 12px;font-size:11px;margin:0;" onclick="AndroidBridge.connectBleDevice(\'' + dev.address + '\')">Connect</button>';
               return '<div style="background:#303134;border:1px solid ' + (dev.isMotoNav ? '#00E5FF' : '#4A4D51') + ';border-radius:12px;padding:9px 11px;display:flex;justify-content:space-between;align-items:center;">' +
-                '<div><div style="font-size:13px;font-weight:800;color:#FFF;">' + badge + dev.name + '</div>' +
+                '<div><div style="font-size:13px;font-weight:800;color:#FFF;">' + badge + dev.name + (isSaved ? ' ★' : '') + '</div>' +
                 '<div style="font-size:10px;color:#9AA0A6;">' + dev.address + ' • Signal ' + dev.rssi + ' dBm</div></div>' + btnHtml + '</div>';
             }).join('');
           }
@@ -1170,12 +1216,13 @@ class MainActivity : AppCompatActivity() {
 
         if (!initialCentered && d.hasGps) {
           initialCentered = true;
-          map.jumpTo({ center: [currentLon, currentLat], zoom: 15.2, pitch: is3DTilt ? 45 : 0 });
+          map.jumpTo({ center: [currentLon, currentLat], zoom: 16.5, pitch: is3DTilt ? 62 : 0 });
         } else if (autoFollow) {
           map.easeTo({
             center: [currentLon, currentLat],
+            zoom: d.active ? 17.2 : 16.5,
             bearing: is3DTilt ? currentBearing : 0,
-            pitch: is3DTilt ? 55 : 0,
+            pitch: is3DTilt ? 62 : 0,
             duration: 850
           });
         }
@@ -1203,7 +1250,7 @@ class MainActivity : AppCompatActivity() {
               document.getElementById('followBtn').classList.remove('active');
               const bounds = new maplibregl.LngLatBounds(firstPt, firstPt);
               lngLatCoords.forEach(function(c) { bounds.extend(c); });
-              map.fitBounds(bounds, { padding: { top: 130, bottom: 130, left: 45, right: 45 }, pitch: 25, duration: 900 });
+              map.fitBounds(bounds, { padding: { top: 130, bottom: 130, left: 45, right: 45 }, pitch: 35, duration: 900 });
             }
           } else if (latLonPts.length === 0 && map.getSource('routeSrc')) {
             lastPolyStr = d.poly;
