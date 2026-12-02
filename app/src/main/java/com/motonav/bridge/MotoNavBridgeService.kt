@@ -38,7 +38,7 @@ import kotlin.math.*
 class MotoNavBridgeService : NotificationListenerService(), LocationListener {
 
     companion object {
-        const val MAPPLS_STATIC_KEY = "PASTE_YOUR_MAPPLS_STATIC_KEY_HERE"
+        const val MAPPLS_STATIC_KEY = "jpmylbqmjyhdkmxzrkikzndehvmpdrdsjdqu"
         const val GOOGLE_ROUTES_API_KEY = "PASTE_YOUR_AIzaSy_KEY_HERE"
         const val FG_CHANNEL_ID = "motonav_live_ride"
         const val FG_NOTIF_ID = 7001
