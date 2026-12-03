@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.mappls.sdk.maps.Mappls
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -230,6 +231,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        try {
+            Mappls.getInstance(applicationContext)
+        } catch (_: Throwable) {}
+
         val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0B0E14")) }
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -364,7 +369,7 @@ class MainActivity : AppCompatActivity() {
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Roboto', system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
+* { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Roboto', system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
     body, html { width: 100%; height: 100%; overflow: hidden; background: #161B24; color: #fff; }
 
     .tab-page { position: absolute; top: 0; left: 0; right: 0; bottom: 58px; display: none; overflow-y: auto; }
@@ -575,7 +580,6 @@ class MainActivity : AppCompatActivity() {
     .nav-item.active { color: #8AB4F8; }
     .nav-icon { font-size: 18px; }
 
-    /* 3D DIRECTIONAL NAVIGATION ARROW POINTER */
     .nav-3d-arrow {
       width: 44px; height: 44px;
       display: flex; align-items: center; justify-content: center;
@@ -589,7 +593,6 @@ class MainActivity : AppCompatActivity() {
 </head>
 <body>
 
-  <!-- TAB 1: 3D MAP + LIVE CLOCK/DATE/WEATHER CARD -->
   <div id="pageMap" class="tab-page active">
     <div id="map"></div>
 
@@ -680,7 +683,6 @@ class MainActivity : AppCompatActivity() {
     </div>
   </div>
 
-  <!-- TAB 2: RIDE STATISTICS + GPX HISTORY -->
   <div id="pageStats" class="tab-page pad-page">
     <div class="page-title">Ride Telemetry & GPX Log</div>
     <div class="hero-speed">
@@ -701,7 +703,6 @@ class MainActivity : AppCompatActivity() {
     <div id="rideHistoryList"><div style="color:#9AA0A6; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
-  <!-- TAB 3: BLUETOOTH DEVICE SCANNER, ROUND HUD SKINS & SERVICE SETUP -->
   <div id="pageHud" class="tab-page pad-page">
     <div class="page-title">ESP32 Round HUD & Pairing</div>
 
@@ -974,7 +975,6 @@ class MainActivity : AppCompatActivity() {
     map.on('load', ensureRouteLayers);
     map.on('style.load', ensureRouteLayers);
 
-    // 3D Navigation Arrow Marker (not a round dot)
     const arrowEl = document.createElement('div');
     arrowEl.className = 'nav-3d-arrow';
     arrowEl.innerHTML =
