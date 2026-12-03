@@ -160,10 +160,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         fun toggleMapTheme(): Boolean {
             isDarkStyle = !isDarkStyle
             runOnUiThread {
-                val map = mapplsMap ?: return@runOnUiThread
-                try {
-                    map.setStyle(if (isDarkStyle) Style.DARK else Style.MAPPLS_STYLE)
-                } catch (_: Throwable) {}
+                mapView.alpha = if (isDarkStyle) 0.85f else 1.0f
             }
             return isDarkStyle
         }
