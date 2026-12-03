@@ -6,26 +6,33 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.mappls.sdk.maps.MapView
-import com.mappls.sdk.maps.Mappls
 import com.mappls.sdk.maps.MapplsMap
 import com.mappls.sdk.maps.OnMapReadyCallback
 import com.mappls.sdk.maps.Style
@@ -35,22 +42,66 @@ import com.mappls.sdk.maps.location.modes.RenderMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
-    private var mapView: MapView? = null
+    private lateinit var mapView: MapView
     private var mapplsMap: MapplsMap? = null
-    private var mapErrorBanner: String = ""
 
-    private var isDarkStyle = false
     private var is3DTilt = true
     private var autoFollow = true
     private var initialCentered = false
+    private var lastPolyStr = ""
+    private var routePolylineRef: Any? = null
+    private var destMarkerRef: Any? = null
 
-    private lateinit var overlayWebView: WebView
     private val handler = Handler(Looper.getMainLooper())
-    private var pageLoaded = false
+    private var searchRunnable: Runnable? = null
+
+    // UI Views
+    private lateinit var topSearchCard: LinearLayout
+    private lateinit var searchInput: EditText
+    private lateinit var clearBtn: TextView
+    private lateinit var suggestionsContainer: LinearLayout
+    private lateinit var suggestionsScroll: ScrollView
+
+    private lateinit var activeTurnBanner: LinearLayout
+    private lateinit var bannerDistText: TextView
+    private lateinit var bannerRoadText: TextView
+
+    private lateinit var clockText: TextView
+    private lateinit var dateWeatherText: TextView
+    private lateinit var speedText: TextView
+    private lateinit var speedBadge: LinearLayout
+
+    // Bottom Cards: Idle Status, Directions Preview (Step 1), Active Nav (Step 2), Nearby Picker
+    private lateinit var idleBottomCard: LinearLayout
+    private lateinit var idleTitleText: TextView
+    private lateinit var idleSubText: TextView
+
+    private lateinit var directionsPreviewCard: LinearLayout
+    private lateinit var dirFromText: TextView
+    private lateinit var dirToText: TextView
+    private lateinit var dirEtaDistText: TextView
+
+    private lateinit var activeNavCard: LinearLayout
+    private lateinit var activeEtaText: TextView
+    private lateinit var activeRouteNameText: TextView
+
+    private lateinit var nearbySheetCard: LinearLayout
+    private lateinit var nearbyHeaderTitle: TextView
+    private lateinit var nearbyItemsList: LinearLayout
+
+    // Tab Pages
+    private lateinit var mapPageContainer: FrameLayout
+    private lateinit var statsPageScroll: ScrollView
+    private lateinit var hudPageScroll: ScrollView
+    private lateinit var statSummaryText: TextView
+    private lateinit var bleStatusText: TextView
+    private lateinit var bleDevicesContainer: LinearLayout
 
     private val gpxPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
@@ -63,316 +114,61 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
     }
 
-    inner class MotoBridgeJS {
-        @JavascriptInterface
-        fun searchPlaces(query: String): String {
-            return MotoNavBridgeService.instance?.searchSuggestionsNative(query) ?: "[]"
-        }
-
-        @JavascriptInterface
-        fun searchNearbyCategory(keyword: String, title: String) {
-            val lat = if (MotoNavBridgeService.liveLat != 0.0) MotoNavBridgeService.liveLat else 22.5726
-            val lon = if (MotoNavBridgeService.liveLon != 0.0) MotoNavBridgeService.liveLon else 88.3639
-
-            Thread {
-                val results = JSONArray()
-                try {
-                    val raw = MotoNavBridgeService.instance?.searchSuggestionsNative("$keyword near $lat,$lon") ?: "[]"
-                    val arr = JSONArray(raw)
-                    for (i in 0 until minOf(arr.length(), 6)) {
-                        val item = arr.getJSONObject(i)
-                        val pLat = item.optDouble("lat", Double.NaN)
-                        val pLon = item.optDouble("lon", Double.NaN)
-                        if (!pLat.isNaN() && !pLon.isNaN()) {
-                            results.put(JSONObject().apply {
-                                put("name", item.optString("name", title))
-                                put("sub", item.optString("sub", ""))
-                                put("dist", item.optString("dist", "Nearby"))
-                                put("lat", pLat)
-                                put("lon", pLon)
-                            })
-                        }
-                    }
-                } catch (_: Throwable) {}
-
-                runOnUiThread {
-                    if (results.length() > 0) {
-                        val js = "window.showNearbySheet(" + JSONObject.quote(title) + ", " + results.toString() + ");"
-                        overlayWebView.evaluateJavascript(js, null)
-                    } else if (keyword.contains("petrol", true) || keyword.contains("fuel", true)) {
-                        MotoNavBridgeService.instance?.findNearestPetrolPump(autoStart = false)
-                    } else {
-                        MotoNavBridgeService.instance?.findNearestAtm(autoStart = false)
-                    }
-                }
-            }.start()
-        }
-
-        @JavascriptInterface
-        fun planRoute(fromText: String, toText: String) {
-            safeStartBridgeService()
-            MotoNavBridgeService.instance?.planFromToRoute(fromText, toText)
-        }
-
-        @JavascriptInterface
-        fun routeToPin(lat: Double, lon: Double, label: String) {
-            safeStartBridgeService()
-            MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label, autoStart = false)
-        }
-
-        @JavascriptInterface
-        fun addStop(lat: Double, lon: Double, label: String) {
-            MotoNavBridgeService.instance?.addWaypointAndRoute(lat, lon, label)
-        }
-
-        @JavascriptInterface
-        fun skipStop() {
-            MotoNavBridgeService.instance?.skipNextWaypoint()
-        }
-
-        @JavascriptInterface
-        fun findFuel() {
-            searchNearbyCategory("petrol pump", "Nearby Fuel Pumps")
-        }
-
-        @JavascriptInterface
-        fun findAtm() {
-            searchNearbyCategory("atm", "Nearby ATMs")
-        }
-
-        @JavascriptInterface
-        fun startNav() {
-            MotoNavBridgeService.instance?.startActiveNavigation()
-            runOnUiThread { recenterMapCamera() }
-        }
-
-        @JavascriptInterface
-        fun stopNav() {
-            MotoNavBridgeService.instance?.stopBuiltInNavigation(true)
-        }
-
-        @JavascriptInterface
-        fun toggleVoice(): Boolean {
-            MotoNavBridgeService.voiceEnabled = !MotoNavBridgeService.voiceEnabled
-            return MotoNavBridgeService.voiceEnabled
-        }
-
-        @JavascriptInterface
-        fun toggleMapTheme(): Boolean {
-            isDarkStyle = !isDarkStyle
-            runOnUiThread {
-                mapView?.alpha = if (isDarkStyle) 0.85f else 1.0f
-            }
-            return isDarkStyle
-        }
-
-        @JavascriptInterface
-        fun toggle3DTilt(): Boolean {
-            is3DTilt = !is3DTilt
-            runOnUiThread { recenterMapCamera() }
-            return is3DTilt
-        }
-
-        @JavascriptInterface
-        fun recenterCamera() {
-            autoFollow = true
-            runOnUiThread { recenterMapCamera() }
-        }
-
-        @JavascriptInterface
-        fun setMapVisible(visible: Boolean) {
-            runOnUiThread {
-                mapView?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-            }
-        }
-
-        @JavascriptInterface
-        fun resetTrip() {
-            MotoNavBridgeService.instance?.resetTripStats()
-        }
-
-        @JavascriptInterface
-        fun savePlace(slot: String, lat: Double, lon: Double, label: String) {
-            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
-            val obj = JSONObject().apply {
-                put("lat", lat)
-                put("lon", lon)
-                put("label", label)
-            }
-            sp.edit().putString("place_$slot", obj.toString()).apply()
-        }
-
-        @JavascriptInterface
-        fun getSavedPlaces(): String {
-            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
-            val res = JSONObject()
-            for (slot in listOf("Home", "Work", "Garage")) {
-                val raw = sp.getString("place_$slot", "") ?: ""
-                if (raw.isNotEmpty()) res.put(slot, JSONObject(raw))
-            }
-            return res.toString()
-        }
-
-        @JavascriptInterface
-        fun getSelectedPin(): String {
-            val obj = JSONObject().apply {
-                put("lat", MotoNavBridgeService.selectedPinLat)
-                put("lon", MotoNavBridgeService.selectedPinLon)
-                put("label", MotoNavBridgeService.selectedPinLabel)
-            }
-            return obj.toString()
-        }
-
-        @JavascriptInterface
-        fun saveSettings(limit: Int, nightMode: Int, is24h: Boolean, skinIdx: Int) {
-            MotoNavBridgeService.instance?.saveSettings(limit, nightMode, is24h, skinIdx)
-        }
-
-        @JavascriptInterface
-        fun saveServiceDetails(cInt: Int, cDone: Double, oInt: Int, oDone: Double, fInt: Int, fDone: Double) {
-            MotoNavBridgeService.instance?.saveServiceConfig(cInt, cDone, oInt, oDone, fInt, fDone)
-        }
-
-        @JavascriptInterface
-        fun getRideHistory(): String {
-            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
-            return sp.getString("rideHistory", "[]") ?: "[]"
-        }
-
-        @JavascriptInterface
-        fun exportGpx(rideId: Long) {
-            val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
-            val arr = JSONArray(sp.getString("rideHistory", "[]"))
-            for (i in 0 until arr.length()) {
-                val item = arr.getJSONObject(i)
-                if (item.optLong("id") == rideId) {
-                    val gpx = item.optString("gpx", "")
-                    val title = item.optString("title", "MotoNav Ride")
-                    val share = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/gpx+xml"
-                        putExtra(Intent.EXTRA_SUBJECT, "$title.gpx")
-                        putExtra(Intent.EXTRA_TEXT, gpx)
-                    }
-                    startActivity(Intent.createChooser(share, "Export GPX Track"))
-                    break
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun importGpx() {
-            runOnUiThread { gpxPickerLauncher.launch("*/*") }
-        }
-
-        @JavascriptInterface
-        fun shareSosWhatsApp() {
-            val lat = MotoNavBridgeService.liveLat
-            val lon = MotoNavBridgeService.liveLon
-            val msg = "SOS / Live Bike Location from MotoNav: https://maps.google.com/?q=$lat,$lon"
-            val url = "https://api.whatsapp.com/send?text=" + URLEncoder.encode(msg, "UTF-8")
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (_: Exception) {
-                val fallback = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, msg)
-                }
-                startActivity(Intent.createChooser(fallback, "Share Live Location"))
-            }
-        }
-
-        @JavascriptInterface
-        fun grantPermissions() {
-            runOnUiThread { requestAllPermissions() }
-        }
-
-        @JavascriptInterface
-        fun openNotificationAccess() {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        }
-
-        @JavascriptInterface
-        fun scanBleDevices() {
-            safeStartBridgeService()
-            MotoNavBridgeService.instance?.startBleScan(clearOld = true)
-        }
-
-        @JavascriptInterface
-        fun connectBleDevice(address: String) {
-            MotoNavBridgeService.instance?.connectToDeviceAddress(address)
-        }
-
-        @JavascriptInterface
-        fun disconnectBleDevice() {
-            MotoNavBridgeService.instance?.disconnectBleDevice()
-        }
-
-        @JavascriptInterface
-        fun forgetSavedBle() {
-            MotoNavBridgeService.instance?.forgetSavedBleDevice()
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
-        try {
-            Mappls.getInstance(applicationContext)
-        } catch (t: Throwable) {
-            mapErrorBanner = "Mappls Init Error: ${t.message}"
-        }
-
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#E2E8F0"))
         }
 
-        try {
-            val mv = MapView(this)
-            mapView = mv
-            root.addView(
-                mv,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            )
-        } catch (t: Throwable) {
-            mapErrorBanner = "MapView Error: ${t.message}"
-        }
-
-        overlayWebView = WebView(this).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.cacheMode = WebSettings.LOAD_DEFAULT
-            webChromeClient = WebChromeClient()
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    pageLoaded = true
-                }
-            }
-            addJavascriptInterface(MotoBridgeJS(), "AndroidBridge")
-        }
-        root.addView(
-            overlayWebView,
+        // TAB 1: Native Mappls Map + Native Floating Controls
+        mapPageContainer = FrameLayout(this)
+        mapView = MapView(this)
+        mapPageContainer.addView(
+            mapView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        buildMapOverlayControls(mapPageContainer)
+        root.addView(
+            mapPageContainer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ).apply { bottomMargin = dp(60) }
+        )
+
+        // TAB 2: Ride Telemetry & GPX
+        statsPageScroll = buildStatsTab()
+        statsPageScroll.visibility = View.GONE
+        root.addView(
+            statsPageScroll,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ).apply { bottomMargin = dp(60) }
+        )
+
+        // TAB 3: ESP32 Round HUD & Pairing
+        hudPageScroll = buildHudTab()
+        hudPageScroll.visibility = View.GONE
+        root.addView(
+            hudPageScroll,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ).apply { bottomMargin = dp(60) }
+        )
+
+        // Bottom Navigation Bar
+        root.addView(buildBottomNavBar())
 
         setContentView(root)
 
-        try {
-            mapView?.onCreate(savedInstanceState)
-            mapView?.getMapAsync(this)
-        } catch (t: Throwable) {
-            mapErrorBanner = "MapAsync Error: ${t.message}"
-        }
-
-        overlayWebView.loadDataWithBaseURL("https://localhost/", buildMapplsStyleUiHtml(), "text/html", "UTF-8", null)
+        mapView.onCreate(savedInstanceState)
+        mapView.getMapAsync(this)
 
         if (hasLocationPermission()) {
             safeStartBridgeService()
@@ -380,84 +176,841 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         requestAllPermissions()
         handleIncomingShareIntent(intent)
 
+        startTelemetryLoop()
+    }
+
+    private fun buildMapOverlayControls(parent: FrameLayout) {
+        // 1. TOP MAPPLS SEARCH BAR + QUICK PILLS + SUGGESTIONS
+        topSearchCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), 0)
+        }
+
+        val searchPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.WHITE, 16, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(6).toFloat()
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+        }
+
+        val badgeM = TextView(this).apply {
+            text = "M"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#00A8E8"), 8, null, 0)
+        }
+        searchPill.addView(badgeM, LinearLayout.LayoutParams(dp(28), dp(28)))
+
+        searchInput = EditText(this).apply {
+            hint = "Search Mappls places, PIN, eLoc..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 14.5f
+            background = null
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(10), dp(6), dp(6), dp(6))
+        }
+        searchPill.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        clearBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#475569"))
+            textSize = 14f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                searchInput.setText("")
+                suggestionsScroll.visibility = View.GONE
+                clearBtn.visibility = View.GONE
+            }
+        }
+        searchPill.addView(clearBtn)
+
+        val goBtn = Button(this).apply {
+            text = "GO"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#00A8E8"), 12, null, 0)
+            setPadding(dp(12), 0, dp(12), 0)
+            setOnClickListener { triggerTextSearch() }
+        }
+        searchPill.addView(goBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
+
+        topSearchCard.addView(searchPill)
+
+        // Quick Category Pills (Petrol Pump, ATM, Home, Set Home, GPX, SOS)
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        chipRow.addView(makeChip("⛽ Petrol Pump", "#FFF7ED", "#C2410C", "#FB923C") {
+            searchNearbyCategory("petrol pump", "Nearby Petrol Pumps")
+        })
+        chipRow.addView(makeChip("🏧 ATM", "#F0F9FF", "#0369A1", "#38BDF8") {
+            searchNearbyCategory("atm", "Nearby ATMs")
+        })
+        chipRow.addView(makeChip("🏠 Home", "#F0FDF4", "#15803D", "#4ADE80") {
+            goHomeLocation()
+        })
+        chipRow.addView(makeChip("📌 Set Home", "#FFFFFF", "#1E293B", "#CBD5E1") {
+            setHomeLocation()
+        })
+        chipRow.addView(makeChip("📂 GPX", "#FFFFFF", "#1E293B", "#CBD5E1") {
+            gpxPickerLauncher.launch("*/*")
+        })
+        chipRow.addView(makeChip("🆘 SOS", "#FEF2F2", "#B91C1C", "#F87171") {
+            shareSosWhatsApp()
+        })
+
+        chipScroll.addView(chipRow)
+        topSearchCard.addView(chipScroll)
+
+        // Autosuggest Dropdown List
+        suggestionsScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            background = roundedBg(Color.WHITE, 16, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(8).toFloat()
+        }
+        suggestionsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        suggestionsScroll.addView(suggestionsContainer)
+        topSearchCard.addView(
+            suggestionsScroll,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)).apply { topMargin = dp(4) }
+        )
+
+        searchInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                triggerTextSearch()
+                true
+            } else false
+        }
+
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val q = s?.toString()?.trim() ?: ""
+                clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                searchRunnable?.let { handler.removeCallbacks(it) }
+                if (q.length < 2) {
+                    suggestionsScroll.visibility = View.GONE
+                    return
+                }
+                val r = Runnable { fetchSuggestions(q) }
+                searchRunnable = r
+                handler.postDelayed(r, 260)
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        parent.addView(
+            topSearchCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+        )
+
+        // 2. ACTIVE TURN-BY-TURN GREEN BANNER (Visible only after tapping START)
+        activeTurnBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundedBg(Color.parseColor("#059669"), 18, null, 0)
+            elevation = dp(8).toFloat()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        bannerDistText = TextView(this).apply {
+            text = "200 m"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        bannerRoadText = TextView(this).apply {
+            text = "Follow Mappls Route"
+            setTextColor(Color.parseColor("#ECFDF5"))
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        activeTurnBanner.addView(bannerDistText)
+        activeTurnBanner.addView(bannerRoadText)
+        parent.addView(
+            activeTurnBanner,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
+                setMargins(dp(12), dp(12), dp(12), 0)
+            }
+        )
+
+        // 3. RIGHT FLOATING BUTTONS (3D Tilt, Recenter, Voice)
+        val fabCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fabCol.addView(makeFab("🧭") {
+            is3DTilt = !is3DTilt
+            recenterMapCamera()
+            Toast.makeText(this, if (is3DTilt) "3D Tilt ON" else "2D Top View", Toast.LENGTH_SHORT).show()
+        })
+        fabCol.addView(makeFab("🎯") {
+            autoFollow = true
+            recenterMapCamera()
+        })
+        fabCol.addView(makeFab("🔊") {
+            MotoNavBridgeService.voiceEnabled = !MotoNavBridgeService.voiceEnabled
+            Toast.makeText(this, if (MotoNavBridgeService.voiceEnabled) "Voice Guidance ON" else "Voice Muted", Toast.LENGTH_SHORT).show()
+        })
+        parent.addView(
+            fabCol,
+            FrameLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                rightMargin = dp(12)
+            }
+        )
+
+        // 4. LEFT CLOCK + SPEEDOMETER BADGE
+        val leftHudCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val clockBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#0F172A"), 14, Color.parseColor("#38BDF8"), 2)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+        clockText = TextView(this).apply {
+            text = "--:--"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        dateWeatherText = TextView(this).apply {
+            text = "MAPPLS LIVE"
+            setTextColor(Color.parseColor("#BAE6FD"))
+            textSize = 9.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        clockBox.addView(clockText)
+        clockBox.addView(dateWeatherText)
+        leftHudCol.addView(clockBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
+        speedBadge = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.WHITE, 30, Color.parseColor("#00A8E8"), 4)
+            elevation = dp(6).toFloat()
+        }
+        speedText = TextView(this).apply {
+            text = "0"
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        val kmhLbl = TextView(this).apply {
+            text = "km/h"
+            setTextColor(Color.parseColor("#64748B"))
+            textSize = 9f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        speedBadge.addView(speedText)
+        speedBadge.addView(kmhLbl)
+        leftHudCol.addView(speedBadge, LinearLayout.LayoutParams(dp(60), dp(60)))
+
+        parent.addView(
+            leftHudCol,
+            FrameLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, 0, dp(145))
+            }
+        )
+
+        // 5A. IDLE BOTTOM STATUS CARD
+        idleBottomCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.WHITE, 20, Color.parseColor("#E2E8F0"), 1)
+            elevation = dp(8).toFloat()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        idleTitleText = TextView(this).apply {
+            text = "Mappls Ready"
+            setTextColor(Color.parseColor("#059669"))
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        idleSubText = TextView(this).apply {
+            text = "Search a place, tap Petrol Pump / ATM, or tap map"
+            setTextColor(Color.parseColor("#475569"))
+            textSize = 12f
+        }
+        idleBottomCard.addView(idleTitleText)
+        idleBottomCard.addView(idleSubText)
+        parent.addView(
+            idleBottomCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, dp(12), dp(10))
+            }
+        )
+
+        // 5B. MAPPLS DIRECTIONS PREVIEW CARD (Step 1: Directions First -> Then Start)
+        directionsPreviewCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundedBg(Color.WHITE, 22, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(10).toFloat()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val dirHeader = TextView(this).apply {
+            text = "DIRECTIONS PREVIEW"
+            setTextColor(Color.parseColor("#0284C7"))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        dirFromText = TextView(this).apply {
+            text = "● From: My Current Location"
+            setTextColor(Color.parseColor("#334155"))
+            textSize = 13f
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        dirToText = TextView(this).apply {
+            text = "📍 To: Destination"
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        dirEtaDistText = TextView(this).apply {
+            text = "Calculating route..."
+            setTextColor(Color.parseColor("#059669"))
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(10))
+        }
+        val dirBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        val startNavBtn = Button(this).apply {
+            text = "▶  START NAVIGATION"
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#059669"), 14, null, 0)
+            setOnClickListener {
+                safeStartBridgeService()
+                MotoNavBridgeService.instance?.startActiveNavigation()
+                autoFollow = true
+                recenterMapCamera()
+            }
+        }
+        dirBtnRow.addView(startNavBtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) })
+
+        val cancelPreviewBtn = Button(this).apply {
+            text = "Cancel"
+            setTextColor(Color.parseColor("#DC2626"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#FEF2F2"), 14, Color.parseColor("#FCA5A5"), 1)
+            setOnClickListener {
+                MotoNavBridgeService.instance?.stopBuiltInNavigation(true)
+                clearRouteVisuals()
+            }
+        }
+        dirBtnRow.addView(cancelPreviewBtn, LinearLayout.LayoutParams(dp(90), dp(44)))
+
+        directionsPreviewCard.addView(dirHeader)
+        directionsPreviewCard.addView(dirFromText)
+        directionsPreviewCard.addView(dirToText)
+        directionsPreviewCard.addView(dirEtaDistText)
+        directionsPreviewCard.addView(dirBtnRow)
+        parent.addView(
+            directionsPreviewCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, dp(12), dp(10))
+            }
+        )
+
+        // 5C. ACTIVE NAVIGATION BOTTOM CARD (Step 2: Running)
+        activeNavCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = roundedBg(Color.WHITE, 20, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(10).toFloat()
+            setPadding(dp(16), dp(12), dp(12), dp(12))
+        }
+        val activeLeft = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        activeEtaText = TextView(this).apply {
+            text = "Navigating..."
+            setTextColor(Color.parseColor("#059669"))
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        activeRouteNameText = TextView(this).apply {
+            text = "Synced with Round HUD"
+            setTextColor(Color.parseColor("#475569"))
+            textSize = 12f
+        }
+        activeLeft.addView(activeEtaText)
+        activeLeft.addView(activeRouteNameText)
+        activeNavCard.addView(activeLeft, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val endNavBtn = Button(this).apply {
+            text = "End"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#DC2626"), 14, null, 0)
+            setOnClickListener {
+                MotoNavBridgeService.instance?.stopBuiltInNavigation(true)
+                clearRouteVisuals()
+            }
+        }
+        activeNavCard.addView(endNavBtn, LinearLayout.LayoutParams(dp(76), dp(42)))
+        parent.addView(
+            activeNavCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, dp(12), dp(10))
+            }
+        )
+
+        // 5D. NEARBY PETROL PUMP / ATM LIST SHEET
+        nearbySheetCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundedBg(Color.WHITE, 22, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(12).toFloat()
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val nearbyTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        nearbyHeaderTitle = TextView(this).apply {
+            text = "Nearby Results"
+            setTextColor(Color.parseColor("#0F172A"))
+            textSize = 15.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        nearbyTop.addView(nearbyHeaderTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val closeNearbyBtn = Button(this).apply {
+            text = "Close"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            background = roundedBg(Color.parseColor("#475569"), 10, null, 0)
+            setOnClickListener { nearbySheetCard.visibility = View.GONE }
+        }
+        nearbyTop.addView(closeNearbyBtn, LinearLayout.LayoutParams(dp(72), dp(34)))
+        nearbySheetCard.addView(nearbyTop)
+
+        val nearbyScroll = ScrollView(this)
+        nearbyItemsList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        nearbyScroll.addView(nearbyItemsList)
+        nearbySheetCard.addView(nearbyScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
+
+        parent.addView(
+            nearbySheetCard,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                setMargins(dp(12), 0, dp(12), dp(10))
+            }
+        )
+    }
+
+    private fun triggerTextSearch() {
+        hideKeyboard()
+        val q = searchInput.text.toString().trim()
+        if (q.isEmpty()) return
+        suggestionsScroll.visibility = View.GONE
+        safeStartBridgeService()
+        dirFromText.text = "● From: My Current Location"
+        dirToText.text = "📍 To: $q"
+        dirEtaDistText.text = "Finding Mappls directions..."
+        MotoNavBridgeService.instance?.planFromToRoute("My Location", q)
+    }
+
+    private fun fetchSuggestions(q: String) {
+        Thread {
+            val raw = MotoNavBridgeService.instance?.searchSuggestionsNative(q) ?: "[]"
+            runOnUiThread {
+                try {
+                    val arr = JSONArray(raw)
+                    suggestionsContainer.removeAllViews()
+                    if (arr.length() == 0) {
+                        suggestionsScroll.visibility = View.GONE
+                        return@runOnUiThread
+                    }
+                    for (i in 0 until minOf(arr.length(), 10)) {
+                        val item = arr.getJSONObject(i)
+                        val name = item.optString("name", q)
+                        val sub = item.optString("sub", "")
+                        val lat = item.optDouble("lat")
+                        val lon = item.optDouble("lon")
+
+                        val row = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(14), dp(10), dp(14), dp(10))
+                            setOnClickListener {
+                                hideKeyboard()
+                                suggestionsScroll.visibility = View.GONE
+                                searchInput.setText(name)
+                                previewDirectionsTo(lat, lon, name)
+                            }
+                        }
+                        val t1 = TextView(this).apply {
+                            text = "📍 $name"
+                            setTextColor(Color.parseColor("#0F172A"))
+                            textSize = 13.5f
+                            typeface = Typeface.DEFAULT_BOLD
+                        }
+                        val t2 = TextView(this).apply {
+                            text = sub
+                            setTextColor(Color.parseColor("#64748B"))
+                            textSize = 11.5f
+                        }
+                        row.addView(t1)
+                        if (sub.isNotEmpty()) row.addView(t2)
+                        suggestionsContainer.addView(row)
+                    }
+                    suggestionsScroll.visibility = View.VISIBLE
+                } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun searchNearbyCategory(keyword: String, title: String) {
+        hideKeyboard()
+        suggestionsScroll.visibility = View.GONE
+        val lat = if (MotoNavBridgeService.liveLat != 0.0) MotoNavBridgeService.liveLat else 22.5726
+        val lon = if (MotoNavBridgeService.liveLon != 0.0) MotoNavBridgeService.liveLon else 88.3639
+
+        Toast.makeText(this, "Searching $title...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val raw = MotoNavBridgeService.instance?.searchSuggestionsNative("$keyword near $lat,$lon") ?: "[]"
+            runOnUiThread {
+                try {
+                    val arr = JSONArray(raw)
+                    nearbyItemsList.removeAllViews()
+                    if (arr.length() == 0) {
+                        if (keyword.contains("petrol", true)) {
+                            MotoNavBridgeService.instance?.findNearestPetrolPump(autoStart = false)
+                        } else {
+                            MotoNavBridgeService.instance?.findNearestAtm(autoStart = false)
+                        }
+                        return@runOnUiThread
+                    }
+                    nearbyHeaderTitle.text = title
+                    for (i in 0 until minOf(arr.length(), 6)) {
+                        val item = arr.getJSONObject(i)
+                        val name = item.optString("name", title)
+                        val sub = item.optString("sub", "")
+                        val pLat = item.optDouble("lat")
+                        val pLon = item.optDouble("lon")
+
+                        val card = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = roundedBg(Color.parseColor("#F8FAFC"), 14, Color.parseColor("#E2E8F0"), 1)
+                            setPadding(dp(12), dp(10), dp(10), dp(10))
+                        }
+                        val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                        val nTxt = TextView(this).apply {
+                            text = name
+                            setTextColor(Color.parseColor("#0F172A"))
+                            textSize = 13.5f
+                            typeface = Typeface.DEFAULT_BOLD
+                        }
+                        val sTxt = TextView(this).apply {
+                            text = sub
+                            setTextColor(Color.parseColor("#64748B"))
+                            textSize = 11f
+                        }
+                        infoCol.addView(nTxt)
+                        if (sub.isNotEmpty()) infoCol.addView(sTxt)
+                        card.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                        val dirBtn = Button(this).apply {
+                            text = "Directions"
+                            setTextColor(Color.WHITE)
+                            textSize = 11.5f
+                            typeface = Typeface.DEFAULT_BOLD
+                            background = roundedBg(Color.parseColor("#00A8E8"), 10, null, 0)
+                            setOnClickListener {
+                                nearbySheetCard.visibility = View.GONE
+                                previewDirectionsTo(pLat, pLon, name)
+                            }
+                        }
+                        card.addView(dirBtn, LinearLayout.LayoutParams(dp(92), dp(36)))
+
+                        nearbyItemsList.addView(
+                            card,
+                            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = dp(8)
+                            }
+                        )
+                    }
+                    nearbySheetCard.visibility = View.VISIBLE
+                } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun previewDirectionsTo(lat: Double, lon: Double, label: String) {
+        safeStartBridgeService()
+        dirFromText.text = "● From: My Current Location"
+        dirToText.text = "📍 To: $label"
+        dirEtaDistText.text = "Calculating route..."
+        MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label, autoStart = false)
+    }
+
+    private fun setHomeLocation() {
+        val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+        val lat = if (MotoNavBridgeService.selectedPinLat != 0.0) MotoNavBridgeService.selectedPinLat else MotoNavBridgeService.liveLat
+        val lon = if (MotoNavBridgeService.selectedPinLon != 0.0) MotoNavBridgeService.selectedPinLon else MotoNavBridgeService.liveLon
+        val lbl = MotoNavBridgeService.selectedPinLabel.ifBlank { "Home" }
+        val obj = JSONObject().apply {
+            put("lat", lat)
+            put("lon", lon)
+            put("label", lbl)
+        }
+        sp.edit().putString("place_Home", obj.toString()).apply()
+        Toast.makeText(this, "Home saved!", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun goHomeLocation() {
+        val sp = getSharedPreferences(MotoNavBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = sp.getString("place_Home", "") ?: ""
+        if (raw.isNotEmpty()) {
+            val obj = JSONObject(raw)
+            previewDirectionsTo(obj.getDouble("lat"), obj.getDouble("lon"), "Home: " + obj.optString("label", "Home"))
+        } else {
+            setHomeLocation()
+        }
+    }
+
+    private fun shareSosWhatsApp() {
+        val lat = MotoNavBridgeService.liveLat
+        val lon = MotoNavBridgeService.liveLon
+        val msg = "SOS / Live Bike Location from MotoNav: https://maps.google.com/?q=$lat,$lon"
+        val url = "https://api.whatsapp.com/send?text=" + URLEncoder.encode(msg, "UTF-8")
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {}
+    }
+
+    private fun buildStatsTab(): ScrollView {
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        val title = TextView(this).apply {
+            text = "Ride Telemetry & Odometer"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        statSummaryText = TextView(this).apply {
+            text = "Speed: 0 km/h\nTrip: 0.00 km"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            setPadding(0, dp(16), 0, dp(16))
+        }
+        val resetBtn = Button(this).apply {
+            text = "Reset Live Odometer"
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#DC2626"), 12, null, 0)
+            setOnClickListener { MotoNavBridgeService.instance?.resetTripStats() }
+        }
+        col.addView(title)
+        col.addView(statSummaryText)
+        col.addView(resetBtn)
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildHudTab(): ScrollView {
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        val title = TextView(this).apply {
+            text = "ESP32 Round HUD Pairing"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        bleStatusText = TextView(this).apply {
+            text = "Tap Scan to find ESP32 HUD"
+            setTextColor(Color.parseColor("#4ADE80"))
+            textSize = 14f
+            setPadding(0, dp(10), 0, dp(10))
+        }
+        val scanBtn = Button(this).apply {
+            text = "🔍 Scan Bluetooth Devices"
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#00A8E8"), 12, null, 0)
+            setOnClickListener {
+                safeStartBridgeService()
+                MotoNavBridgeService.instance?.startBleScan(clearOld = true)
+            }
+        }
+        bleDevicesContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, dp(12))
+        }
+        val permBtn = Button(this).apply {
+            text = "Grant GPS & Bluetooth Permissions"
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#1E293B"), 12, null, 0)
+            setOnClickListener { requestAllPermissions() }
+        }
+        val notifBtn = Button(this).apply {
+            text = "Enable WhatsApp & Media Notification Access"
+            setTextColor(Color.WHITE)
+            background = roundedBg(Color.parseColor("#1E293B"), 12, null, 0)
+            setOnClickListener { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        }
+        col.addView(title)
+        col.addView(bleStatusText)
+        col.addView(scanBtn)
+        col.addView(bleDevicesContainer)
+        col.addView(permBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        col.addView(notifBtn)
+        scroll.addView(col)
+        return scroll
+    }
+
+    private fun buildBottomNavBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.WHITE)
+            elevation = dp(10).toFloat()
+        }
+        fun navBtn(label: String, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextColor(Color.parseColor("#0F172A"))
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setOnClickListener { onClick() }
+            }
+        }
+        bar.addView(navBtn("🗺️ Mappls") {
+            mapPageContainer.visibility = View.VISIBLE
+            statsPageScroll.visibility = View.GONE
+            hudPageScroll.visibility = View.GONE
+        }, LinearLayout.LayoutParams(0, dp(60), 1f))
+
+        bar.addView(navBtn("📊 Trips") {
+            mapPageContainer.visibility = View.GONE
+            statsPageScroll.visibility = View.VISIBLE
+            hudPageScroll.visibility = View.GONE
+        }, LinearLayout.LayoutParams(0, dp(60), 1f))
+
+        bar.addView(navBtn("🏍️ Round HUD") {
+            mapPageContainer.visibility = View.GONE
+            statsPageScroll.visibility = View.GONE
+            hudPageScroll.visibility = View.VISIBLE
+        }, LinearLayout.LayoutParams(0, dp(60), 1f))
+
+        return FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(60), Gravity.BOTTOM).let { lp ->
+            bar.layoutParams = lp
+            bar
+        }
+    }
+
+    private fun startTelemetryLoop() {
+        val timeFmt = SimpleDateFormat("hh:mm a", Locale.US)
+        val dateFmt = SimpleDateFormat("EEE dd MMM", Locale.US)
+
         handler.post(object : Runnable {
             override fun run() {
-                if (pageLoaded) {
-                    val tripKm = MotoNavBridgeService.tripDistanceMeters / 1000.0
-                    val movSec = MotoNavBridgeService.movingTimeSeconds
-                    val avgSpd = if (movSec > 10) ((tripKm / (movSec / 3600.0))).toInt() else 0
-                    val mins = movSec / 60
-                    val secs = movSec % 60
+                val now = Date()
+                clockText.text = timeFmt.format(now)
+                dateWeatherText.text = "${dateFmt.format(now).uppercase()} • ${MotoNavBridgeService.weatherSummary}"
 
-                    val payload = JSONObject().apply {
-                        put("mapErr", mapErrorBanner)
-                        put("ble", MotoNavBridgeService.statusText)
-                        put("bleDevices", JSONArray(MotoNavBridgeService.discoveredDevices.values).toString())
-                        put("connectedAddr", MotoNavBridgeService.connectedDeviceAddress)
-                        put("savedAddr", MotoNavBridgeService.savedBleAddress)
-                        put("lastJson", MotoNavBridgeService.lastSentJson)
-                        put("navStatus", MotoNavBridgeService.navStatusText)
-                        put("routeTitle", MotoNavBridgeService.routeSummaryTitle)
-                        put("active", MotoNavBridgeService.isRouteActive)
-                        put("preview", MotoNavBridgeService.isRoutePreview)
-                        put("turn", MotoNavBridgeService.nextTurnBanner)
-                        put("eta", MotoNavBridgeService.etaSummary)
-                        put("lat", MotoNavBridgeService.liveLat)
-                        put("lon", MotoNavBridgeService.liveLon)
-                        put("bearing", MotoNavBridgeService.liveBearing)
-                        put("hasGps", MotoNavBridgeService.hasRealGps)
-                        put("alt", MotoNavBridgeService.liveAltMeters)
-                        put("acc", MotoNavBridgeService.liveAccuracyMeters)
-                        put("speed", MotoNavBridgeService.liveSpeedKmh)
-                        put("speedLimit", MotoNavBridgeService.speedLimitKmh)
-                        put("night", MotoNavBridgeService.instance?.isNightActive() ?: false)
-                        put("clock24h", MotoNavBridgeService.clock24h)
-                        put("skinIdx", MotoNavBridgeService.clusterSkinIdx)
-                        put("weather", MotoNavBridgeService.weatherSummary)
-                        put("cInt", MotoNavBridgeService.chainIntervalKm)
-                        put("cDone", MotoNavBridgeService.chainDoneKm.toInt())
-                        put("oInt", MotoNavBridgeService.oilIntervalKm)
-                        put("oDone", MotoNavBridgeService.oilDoneKm.toInt())
-                        put("fInt", MotoNavBridgeService.filterIntervalKm)
-                        put("fDone", MotoNavBridgeService.filterDoneKm.toInt())
-                        put("media", MotoNavBridgeService.mediaTitle)
-                        put("maxSpeed", MotoNavBridgeService.maxSpeedKmh)
-                        put("avgSpeed", avgSpd)
-                        put("tripKm", String.format(Locale.US, "%.2f", tripKm))
-                        put("moveTime", String.format(Locale.US, "%02d:%02d", mins, secs))
-                        put("voice", MotoNavBridgeService.voiceEnabled)
-                        put("steps", MotoNavBridgeService.stepsListJson)
-                        put("waypoints", MotoNavBridgeService.waypointsListJson)
+                val spd = MotoNavBridgeService.liveSpeedKmh
+                speedText.text = spd.toString()
+                speedBadge.background = roundedBg(
+                    if (spd > MotoNavBridgeService.speedLimitKmh) Color.parseColor("#FEF2F2") else Color.WHITE,
+                    30,
+                    if (spd > MotoNavBridgeService.speedLimitKmh) Color.parseColor("#DC2626") else Color.parseColor("#00A8E8"),
+                    4
+                )
+
+                val tripKm = MotoNavBridgeService.tripDistanceMeters / 1000.0
+                statSummaryText.text = String.format(
+                    Locale.US,
+                    "Current Speed: %d km/h\nMax Speed: %d km/h\nTrip Distance: %.2f km\nAltitude: %d m\nGPS Accuracy: %d m",
+                    spd, MotoNavBridgeService.maxSpeedKmh, tripKm,
+                    MotoNavBridgeService.liveAltMeters, MotoNavBridgeService.liveAccuracyMeters
+                )
+
+                bleStatusText.text = "HUD: ${MotoNavBridgeService.statusText}"
+                refreshBleList()
+
+                // STEP 2: ACTIVE NAVIGATION vs STEP 1: DIRECTIONS PREVIEW vs IDLE
+                if (MotoNavBridgeService.isRouteActive) {
+                    topSearchCard.visibility = View.GONE
+                    activeTurnBanner.visibility = View.VISIBLE
+                    idleBottomCard.visibility = View.GONE
+                    directionsPreviewCard.visibility = View.GONE
+                    activeNavCard.visibility = View.VISIBLE
+
+                    val parts = MotoNavBridgeService.nextTurnBanner.split("•")
+                    bannerDistText.text = parts.getOrNull(0)?.trim() ?: "Follow Route"
+                    bannerRoadText.text = parts.getOrNull(1)?.trim() ?: MotoNavBridgeService.routeSummaryTitle
+                    activeEtaText.text = MotoNavBridgeService.etaSummary.ifBlank { MotoNavBridgeService.navStatusText }
+                    activeRouteNameText.text = "${MotoNavBridgeService.routeSummaryTitle} • HUD: ${MotoNavBridgeService.statusText}"
+                } else if (MotoNavBridgeService.isRoutePreview) {
+                    topSearchCard.visibility = View.VISIBLE
+                    activeTurnBanner.visibility = View.GONE
+                    idleBottomCard.visibility = View.GONE
+                    directionsPreviewCard.visibility = View.VISIBLE
+                    activeNavCard.visibility = View.GONE
+
+                    dirToText.text = "📍 To: ${MotoNavBridgeService.routeSummaryTitle.ifBlank { "Destination" }}"
+                    dirEtaDistText.text = MotoNavBridgeService.etaSummary.ifBlank { "Route Ready" }
+                } else {
+                    topSearchCard.visibility = View.VISIBLE
+                    activeTurnBanner.visibility = View.GONE
+                    idleBottomCard.visibility = View.VISIBLE
+                    directionsPreviewCard.visibility = View.GONE
+                    activeNavCard.visibility = View.GONE
+
+                    idleTitleText.text = MotoNavBridgeService.navStatusText
+                    idleSubText.text = if (MotoNavBridgeService.hasRealGps) {
+                        "GPS Lock (${MotoNavBridgeService.liveAccuracyMeters}m) • ESP32: ${MotoNavBridgeService.statusText}"
+                    } else {
+                        "Waiting for GPS • ESP32: ${MotoNavBridgeService.statusText}"
                     }
-                    overlayWebView.evaluateJavascript("window.updateTelemetry(" + payload.toString() + ");", null)
-                    syncCameraFromTelemetry()
                 }
+
+                syncNativeMapVisuals()
                 handler.postDelayed(this, 900L)
             }
         })
     }
 
-    private fun hasLocationPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-               ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun safeStartBridgeService() {
-        try {
-            val intent = Intent(this, MotoNavBridgeService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
+    private fun refreshBleList() {
+        val devs = MotoNavBridgeService.discoveredDevices.values.toList()
+        if (devs.isEmpty()) return
+        bleDevicesContainer.removeAllViews()
+        for (obj in devs) {
+            val name = obj.optString("name", "ESP32")
+            val addr = obj.optString("address", "")
+            val isConn = addr == MotoNavBridgeService.connectedDeviceAddress
+            val btn = Button(this).apply {
+                text = if (isConn) "✓ Connected: $name ($addr)" else "Connect: $name ($addr)"
+                setTextColor(Color.WHITE)
+                background = roundedBg(if (isConn) Color.parseColor("#059669") else Color.parseColor("#1E293B"), 10, null, 0)
+                setOnClickListener { MotoNavBridgeService.instance?.connectToDeviceAddress(addr) }
             }
-        } catch (_: Throwable) {}
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (hasLocationPermission()) {
-            safeStartBridgeService()
-            mapplsMap?.getStyle { style -> enableLocationPuck(style) }
+            bleDevicesContainer.addView(
+                btn,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            )
         }
     }
 
@@ -471,35 +1024,31 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             map.addOnCameraMoveStartedListener { reason ->
                 if (reason == MapplsMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                     autoFollow = false
-                    overlayWebView.evaluateJavascript("window.setFollowActive(false);", null)
                 }
             }
             map.addOnMapClickListener { point ->
                 try {
-                    val latField = point.javaClass.getField("latitude")
-                    val lonField = point.javaClass.getField("longitude")
-                    val pLat = latField.getDouble(point)
-                    val pLon = lonField.getDouble(point)
-                    MotoNavBridgeService.instance?.routeToCoordinates(pLat, pLon, "Pinned Location", autoStart = false)
+                    val pLat = point.javaClass.getField("latitude").getDouble(point)
+                    val pLon = point.javaClass.getField("longitude").getDouble(point)
+                    previewDirectionsTo(pLat, pLon, "Pinned Location")
                 } catch (_: Throwable) {}
                 true
             }
             moveCameraTo(
                 if (MotoNavBridgeService.liveLat != 0.0) MotoNavBridgeService.liveLat else 22.5726,
                 if (MotoNavBridgeService.liveLon != 0.0) MotoNavBridgeService.liveLon else 88.3639,
-                15.0,
+                15.5,
                 45.0,
                 0.0
             )
             map.getStyle { style -> enableLocationPuck(style) }
         } catch (t: Throwable) {
-            mapErrorBanner = "onMapReady Error: ${t.message}"
+            Toast.makeText(this, "Map Setup: ${t.message}", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onMapError(errorCode: Int, errorMessage: String?) {
-        mapErrorBanner = "Mappls Auth ($errorCode): $errorMessage"
-        Toast.makeText(this, mapErrorBanner, Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Mappls ($errorCode): $errorMessage", Toast.LENGTH_LONG).show()
     }
 
     @SuppressLint("MissingPermission")
@@ -550,9 +1099,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         )
     }
 
-    private fun syncCameraFromTelemetry() {
+    private fun syncNativeMapVisuals() {
+        val map = mapplsMap ?: return
         val lat = MotoNavBridgeService.liveLat
         val lon = MotoNavBridgeService.liveLon
+
         if (MotoNavBridgeService.hasRealGps && lat != 0.0 && lon != 0.0) {
             if (!initialCentered) {
                 initialCentered = true
@@ -560,6 +1111,132 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             } else if (autoFollow) {
                 recenterMapCamera()
             }
+        }
+
+        val polyJson = MotoNavBridgeService.activeRoutePolylineJson
+        if (polyJson.isNotEmpty() && polyJson != lastPolyStr) {
+            try {
+                val arr = JSONArray(polyJson)
+                if (arr.length() > 1) {
+                    val latLngClass = Class.forName("com.mappls.sdk.maps.geometry.LatLng")
+                    val ctor = latLngClass.getConstructor(Double::class.javaPrimitiveType, Double::class.javaPrimitiveType)
+                    val ptsList = ArrayList<Any>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val pair = arr.getJSONArray(i)
+                        ptsList.add(ctor.newInstance(pair.getDouble(0), pair.getDouble(1)))
+                    }
+
+                    clearRouteVisuals()
+
+                    val polyOptClass = Class.forName("com.mappls.sdk.maps.annotations.PolylineOptions")
+                    val polyOpt = polyOptClass.getConstructor().newInstance()
+                    polyOptClass.getMethod("addAll", Iterable::class.java).invoke(polyOpt, ptsList)
+                    polyOptClass.getMethod("color", Int::class.javaPrimitiveType).invoke(polyOpt, Color.parseColor("#00A8E8"))
+                    polyOptClass.getMethod("width", Float::class.javaPrimitiveType).invoke(polyOpt, 8f)
+                    routePolylineRef = map.javaClass.getMethod("addPolyline", polyOptClass).invoke(map, polyOpt)
+
+                    val markerOptClass = Class.forName("com.mappls.sdk.maps.annotations.MarkerOptions")
+                    val markerOpt = markerOptClass.getConstructor().newInstance()
+                    markerOptClass.getMethod("position", latLngClass).invoke(markerOpt, ptsList.last())
+                    markerOptClass.getMethod("title", String::class.java).invoke(markerOpt, MotoNavBridgeService.routeSummaryTitle)
+                    destMarkerRef = map.javaClass.getMethod("addMarker", markerOptClass).invoke(map, markerOpt)
+
+                    lastPolyStr = polyJson
+                    autoFollow = false
+                    val midPair = arr.getJSONArray(arr.length() / 2)
+                    moveCameraTo(midPair.getDouble(0), midPair.getDouble(1), 13.5, 25.0, 0.0)
+                } else if (arr.length() == 0) {
+                    clearRouteVisuals()
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun clearRouteVisuals() {
+        val map = mapplsMap ?: return
+        try {
+            routePolylineRef?.let {
+                val polyClass = Class.forName("com.mappls.sdk.maps.annotations.Polyline")
+                map.javaClass.getMethod("removePolyline", polyClass).invoke(map, it)
+            }
+            destMarkerRef?.let {
+                val markerClass = Class.forName("com.mappls.sdk.maps.annotations.Marker")
+                map.javaClass.getMethod("removeMarker", markerClass).invoke(map, it)
+            }
+        } catch (_: Throwable) {}
+        routePolylineRef = null
+        destMarkerRef = null
+        lastPolyStr = ""
+    }
+
+    private fun makeChip(label: String, bgHex: String, textHex: String, borderHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor(textHex))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor(bgHex), 20, Color.parseColor(borderHex), 1)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(7)
+            }
+        }
+    }
+
+    private fun makeFab(icon: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = icon
+            textSize = 18f
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.WHITE, 14, Color.parseColor("#CBD5E1"), 1)
+            elevation = dp(6).toFloat()
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                bottomMargin = dp(8)
+            }
+        }
+    }
+
+    private fun roundedBg(fillColor: Int, radiusDp: Int, strokeColor: Int?, strokeWidthDp: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fillColor)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != null && strokeWidthDp > 0) {
+                setStroke(dp(strokeWidthDp), strokeColor)
+            }
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(searchInput.windowToken, 0)
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+               ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun safeStartBridgeService() {
+        try {
+            val intent = Intent(this, MotoNavBridgeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (hasLocationPermission()) {
+            safeStartBridgeService()
+            mapplsMap?.getStyle { style -> enableLocationPuck(style) }
         }
     }
 
@@ -602,818 +1279,36 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     override fun onStart() {
         super.onStart()
-        try { mapView?.onStart() } catch (_: Throwable) {}
+        mapView.onStart()
     }
 
     override fun onResume() {
         super.onResume()
-        try { mapView?.onResume() } catch (_: Throwable) {}
+        mapView.onResume()
     }
 
     override fun onPause() {
-        try { mapView?.onPause() } catch (_: Throwable) {}
+        mapView.onPause()
         super.onPause()
     }
 
     override fun onStop() {
-        try { mapView?.onStop() } catch (_: Throwable) {}
+        mapView.onStop()
         super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        try { mapView?.onSaveInstanceState(outState) } catch (_: Throwable) {}
+        mapView.onSaveInstanceState(outState)
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        try { mapView?.onLowMemory() } catch (_: Throwable) {}
+        mapView.onLowMemory()
     }
 
     override fun onDestroy() {
-        try { mapView?.onDestroy() } catch (_: Throwable) {}
+        mapView.onDestroy()
         super.onDestroy()
     }
-
-    private fun buildMapplsStyleUiHtml(): String = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Roboto', system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
-    body, html { width: 100%; height: 100%; overflow: hidden; background: transparent !important; color: #1E293B; }
-
-    .tab-page { position: absolute; top: 0; left: 0; right: 0; bottom: 62px; display: none; overflow-y: auto; }
-    .tab-page.active { display: block; }
-    #pageMap { overflow: hidden; background: transparent !important; pointer-events: none; }
-
-    .mappls-top-bar, .mappls-nav-banner, .mappls-fabs, .mappls-bottom-sheet, .nearby-sheet, .steps-drawer {
-      pointer-events: auto;
-    }
-
-    .mappls-top-bar {
-      position: absolute; top: 12px; left: 12px; right: 12px; z-index: 12;
-      display: flex; flex-direction: column; gap: 8px;
-    }
-    .mappls-search-box {
-      background: #FFFFFF; border-radius: 16px;
-      padding: 6px 10px 6px 14px; display: flex; align-items: center; gap: 8px;
-      box-shadow: 0 6px 22px rgba(15, 23, 42, 0.22);
-      border: 1px solid #E2E8F0;
-    }
-    .mappls-brand-dot {
-      width: 26px; height: 26px; border-radius: 8px;
-      background: linear-gradient(135deg, #00A8E8, #0077B6);
-      color: #FFF; font-weight: 900; font-size: 13px;
-      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
-    }
-    .mappls-search-box input {
-      flex: 1; background: transparent; border: none; outline: none;
-      color: #0F172A; font-size: 14.5px; font-weight: 600; padding: 7px 2px;
-    }
-    .mappls-search-box input::placeholder { color: #64748B; font-weight: 500; }
-    .clear-search-btn {
-      display: none; background: #F1F5F9; color: #475569; border: none;
-      border-radius: 50%; width: 24px; height: 24px; font-size: 12px; font-weight: 800;
-    }
-    .mappls-go-btn {
-      background: #00A8E8; color: #FFF; border: none; border-radius: 12px;
-      padding: 8px 14px; font-size: 12px; font-weight: 900; letter-spacing: 0.3px;
-    }
-    .mappls-dir-btn {
-      background: #E0F2FE; color: #0284C7; border: none; border-radius: 12px;
-      width: 34px; height: 34px; font-size: 16px; font-weight: 900;
-    }
-
-    .quick-pills-row { display: flex; gap: 7px; overflow-x: auto; padding: 2px 1px; }
-    .quick-pills-row::-webkit-scrollbar { display: none; }
-    .m-pill {
-      background: #FFFFFF; border: 1px solid #E2E8F0; color: #1E293B;
-      border-radius: 99px; padding: 7px 13px; font-size: 12px; font-weight: 800;
-      white-space: nowrap; box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
-      display: flex; align-items: center; gap: 5px;
-    }
-    .m-pill.fuel { border-color: #FB923C; color: #C2410C; background: #FFF7ED; }
-    .m-pill.atm { border-color: #38BDF8; color: #0369A1; background: #F0F9FF; }
-    .m-pill.home { border-color: #4ADE80; color: #15803D; background: #F0FDF4; }
-    .m-pill.sos { border-color: #F87171; color: #B91C1C; background: #FEF2F2; }
-
-    .from-to-card {
-      display: none; flex-direction: column; gap: 8px;
-      background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 18px;
-      padding: 12px; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.25);
-    }
-    .ft-row { display: flex; align-items: center; gap: 8px; }
-    .ft-dot-a { width: 10px; height: 10px; border-radius: 50%; border: 3px solid #00A8E8; }
-    .ft-dot-b { width: 10px; height: 10px; border-radius: 50%; background: #F97316; }
-    .from-to-card input {
-      flex: 1; background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 10px;
-      color: #0F172A; font-size: 13.5px; font-weight: 600; padding: 8px 10px; outline: none;
-    }
-
-    .suggestions-box {
-      display: none; flex-direction: column; background: #FFFFFF;
-      border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden;
-      max-height: 290px; overflow-y: auto;
-      box-shadow: 0 12px 30px rgba(15, 23, 42, 0.25);
-    }
-    .sug-item {
-      padding: 11px 14px; border-bottom: 1px solid #F1F5F9; font-size: 13.5px; color: #0F172A;
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
-    }
-    .sug-sub { font-size: 11.5px; color: #64748B; margin-top: 2px; }
-    .sug-stop-btn {
-      background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; border-radius: 8px;
-      padding: 5px 9px; font-size: 11px; font-weight: 800; white-space: nowrap;
-    }
-
-    .mappls-nav-banner {
-      display: none; position: absolute; top: 12px; left: 12px; right: 12px; z-index: 15;
-      background: linear-gradient(135deg, #059669, #10B981); border-radius: 18px; padding: 13px 16px;
-      box-shadow: 0 8px 24px rgba(5, 150, 105, 0.45); align-items: center; gap: 12px; color: #FFF;
-    }
-    .nav-turn-info { flex: 1; overflow: hidden; }
-    .nav-turn-dist { font-size: 23px; font-weight: 900; line-height: 1.05; }
-    .nav-turn-road { font-size: 14px; font-weight: 700; color: #ECFDF5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
-    .btn-skip-wp {
-      background: rgba(0,0,0,0.22); color: #FFF; border: 1px solid rgba(255,255,255,0.45);
-      border-radius: 12px; padding: 6px 10px; font-size: 11px; font-weight: 800;
-    }
-
-    .mappls-fabs {
-      position: absolute; right: 12px; top: 135px; z-index: 11;
-      display: flex; flex-direction: column; gap: 9px;
-    }
-    .m-fab {
-      width: 44px; height: 44px; border-radius: 14px;
-      background: #FFFFFF; border: 1px solid #E2E8F0; color: #1E293B;
-      font-size: 18px; display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
-    }
-    .m-fab.active { background: #E0F2FE; color: #0284C7; border-color: #38BDF8; }
-
-    .map-clock-card {
-      position: absolute; left: 12px; bottom: 162px; z-index: 11;
-      background: rgba(15, 23, 42, 0.9);
-      border: 1.5px solid #38BDF8;
-      border-radius: 14px; padding: 7px 11px; color: #FFF;
-      box-shadow: 0 6px 16px rgba(0,0,0,0.35);
-    }
-    .mc-time { font-size: 18px; font-weight: 900; line-height: 1; }
-    .mc-time span { color: #38BDF8; }
-    .mc-date { font-size: 9.5px; font-weight: 800; color: #BAE6FD; margin-top: 3px; }
-
-    .mappls-speed-circle {
-      position: absolute; left: 12px; bottom: 94px; z-index: 11;
-      width: 58px; height: 58px; border-radius: 50%;
-      background: #FFFFFF; border: 4px solid #00A8E8;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
-      box-shadow: 0 6px 16px rgba(15, 23, 42, 0.25);
-    }
-    .mappls-speed-circle.overspeed { border-color: #DC2626; background: #FEF2F2; }
-    .spd-num { font-size: 20px; font-weight: 900; color: #0F172A; line-height: 1; }
-    .spd-lbl { font-size: 9px; font-weight: 800; color: #64748B; }
-
-    .mappls-bottom-sheet {
-      position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 12;
-      background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 20px;
-      padding: 13px 15px; display: flex; align-items: center; justify-content: space-between;
-      box-shadow: 0 -4px 24px rgba(15, 23, 42, 0.18);
-    }
-    .eta-main { font-size: 17px; font-weight: 900; color: #059669; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .eta-sub { font-size: 11.5px; color: #475569; font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .btn-start-nav {
-      background: #00A8E8; color: #FFF; border: none; border-radius: 12px;
-      padding: 10px 16px; font-size: 13px; font-weight: 900; margin-right: 6px;
-    }
-    .btn-exit-nav {
-      background: #EF4444; color: #FFF; border: none; border-radius: 12px;
-      padding: 10px 14px; font-size: 13px; font-weight: 900;
-    }
-    .btn-steps-nav {
-      background: #E0F2FE; color: #0284C7; border: none; border-radius: 12px;
-      padding: 10px 12px; font-size: 12px; font-weight: 800; margin-right: 6px;
-    }
-
-    .nearby-sheet {
-      display: none; position: absolute; left: 12px; right: 12px; bottom: 10px; z-index: 22;
-      background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 22px; padding: 14px;
-      max-height: 52%; flex-direction: column;
-      box-shadow: 0 -8px 30px rgba(15, 23, 42, 0.28);
-    }
-    .nearby-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-    .nearby-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-    .nearby-row {
-      background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 14px; padding: 10px 12px;
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    }
-
-    .steps-drawer {
-      position: absolute; inset: 12px; z-index: 25; background: #FFFFFF; color: #0F172A;
-      border: 1px solid #CBD5E1; border-radius: 20px; padding: 16px;
-      display: none; flex-direction: column;
-    }
-    .steps-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-    .steps-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-    .step-item { background: #F1F5F9; padding: 11px 12px; border-radius: 12px; display: flex; justify-content: space-between; font-size: 13px; }
-
-    .pad-page { padding: 16px; background: #0F172A; color: #F8FAFC; }
-    .page-title { font-size: 20px; font-weight: 900; color: #38BDF8; margin-bottom: 12px; }
-    .hero-speed {
-      background: #1E293B; border: 1px solid #334155; border-radius: 20px;
-      padding: 16px; text-align: center; margin-bottom: 12px;
-    }
-    .hero-num { font-size: 52px; font-weight: 900; color: #4ADE80; line-height: 1; }
-    .hero-lbl { font-size: 11px; font-weight: 800; color: #94A3B8; margin-top: 4px; }
-    .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
-    .stat-card { background: #1E293B; border: 1px solid #334155; border-radius: 14px; padding: 12px; }
-    .sc-val { font-size: 18px; font-weight: 900; color: #FFFFFF; }
-    .sc-lbl { font-size: 10px; color: #94A3B8; font-weight: 700; margin-top: 2px; }
-
-    .ride-card {
-      background: #1E293B; border: 1px solid #334155; border-radius: 14px; padding: 12px;
-      margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;
-    }
-    .gpx-btn {
-      background: #0F172A; color: #38BDF8; border: 1px solid #38BDF8; border-radius: 8px;
-      padding: 6px 10px; font-size: 11px; font-weight: 800;
-    }
-
-    .setup-card { background: #1E293B; border: 1px solid #334155; border-radius: 16px; padding: 14px; margin-bottom: 10px; }
-    .srv-form-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12px; }
-    .srv-form-row input {
-      width: 74px; background: #0F172A; border: 1px solid #475569; color: #FFF;
-      border-radius: 8px; padding: 6px 8px; font-size: 12px; text-align: right;
-    }
-    .skin-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-top: 8px; }
-    .skin-btn {
-      background: #0F172A; border: 1.5px solid #475569; color: #E2E8F0;
-      border-radius: 10px; padding: 8px 4px; font-size: 11px; font-weight: 800; text-align: center;
-    }
-    .skin-btn.active { border-color: #38BDF8; background: #0C4A6E; color: #38BDF8; }
-    .dark-chip {
-      background: #0F172A; border: 1px solid #475569; color: #E2E8F0;
-      border-radius: 99px; padding: 6px 11px; font-size: 11px; font-weight: 800;
-    }
-    .dark-chip.active { border-color: #38BDF8; color: #38BDF8; background: #0C4A6E; }
-
-    .full-btn {
-      width: 100%; background: #1E293B; border: 1px solid #334155; color: #F8FAFC;
-      padding: 12px; border-radius: 12px; font-size: 13px; font-weight: 800; margin-bottom: 8px; text-align: left;
-    }
-    .full-btn.blue { background: #00A8E8; border-color: #00A8E8; color: #FFF; }
-    .json-box { font-family: monospace; font-size: 10px; color: #38BDF8; background: #0F172A; padding: 8px; border-radius: 8px; word-break: break-all; margin-top: 6px; }
-
-    .bottom-nav {
-      position: fixed; bottom: 0; left: 0; right: 0; height: 62px; z-index: 30;
-      background: #FFFFFF; border-top: 1px solid #E2E8F0; display: flex;
-    }
-    .nav-item {
-      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      gap: 2px; color: #64748B; font-size: 11.5px; font-weight: 800; border: none; background: transparent;
-    }
-    .nav-item.active { color: #00A8E8; }
-    .nav-icon { font-size: 19px; }
-  </style>
-</head>
-<body>
-
-  <div id="pageMap" class="tab-page active">
-    <div class="mappls-top-bar" id="idleSearchWrap">
-      <div class="mappls-search-box" id="quickSearchPill">
-        <div class="mappls-brand-dot">M</div>
-        <input id="quickDestBox" type="text" placeholder="Search Mappls places, PIN, eLoc..." oninput="onTypeSearch(this.value)" />
-        <button class="clear-search-btn" id="clearSearchBtn" onclick="clearSearchInput()">✕</button>
-        <button class="mappls-go-btn" onclick="startQuickSearch()">GO</button>
-        <button class="mappls-dir-btn" onclick="toggleFromToCard(true)" title="Directions">↱</button>
-      </div>
-
-      <div class="from-to-card" id="fromToCard">
-        <div class="ft-row">
-          <div class="ft-dot-a"></div>
-          <input id="fromBox" type="text" value="My Location" placeholder="Starting point" />
-          <button class="mappls-dir-btn" onclick="toggleFromToCard(false)">✕</button>
-        </div>
-        <div class="ft-row">
-          <div class="ft-dot-b"></div>
-          <input id="toBox" type="text" placeholder="Choose destination" oninput="onTypeSearch(this.value)" />
-          <button class="mappls-go-btn" onclick="startFromTo()">ROUTE</button>
-        </div>
-      </div>
-
-      <div class="quick-pills-row">
-        <button class="m-pill fuel" onclick="AndroidBridge.findFuel()">⛽ Petrol Pump</button>
-        <button class="m-pill atm" onclick="AndroidBridge.findAtm()">🏧 ATM</button>
-        <button class="m-pill home" onclick="goHomeLocation()">🏠 Home</button>
-        <button class="m-pill" onclick="setHomeLocation()">📌 Set Home</button>
-        <button class="m-pill" onclick="AndroidBridge.importGpx()">📂 GPX</button>
-        <button class="m-pill sos" onclick="AndroidBridge.shareSosWhatsApp()">🆘 SOS</button>
-      </div>
-
-      <div class="suggestions-box" id="sugBox"></div>
-    </div>
-
-    <div class="mappls-nav-banner" id="activeTurnBanner">
-      <div style="font-size:28px;">⬆️</div>
-      <div class="nav-turn-info" onclick="openStepsDrawer()">
-        <div class="nav-turn-dist" id="bannerDist">200 m</div>
-        <div class="nav-turn-road" id="bannerRoad">Following Mappls Route</div>
-      </div>
-      <button class="btn-skip-wp" id="skipWpBtn" style="display:none;" onclick="AndroidBridge.skipStop()">Skip Stop</button>
-    </div>
-
-    <div class="mappls-fabs">
-      <button class="m-fab" id="themeFab" onclick="toggleMapTheme()" title="Day / Night Map">🌓</button>
-      <button class="m-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Tilt">🧭</button>
-      <button class="m-fab active" id="followBtn" onclick="recenterCamera()" title="My Location">🎯</button>
-      <button class="m-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
-    </div>
-
-    <div class="map-clock-card">
-      <div class="mc-time" id="mapClockTime">--<span>:</span>--</div>
-      <div class="mc-date" id="mapClockDate">MAPPLS • --°C</div>
-    </div>
-
-    <div class="mappls-speed-circle" id="speedCircle">
-      <div class="spd-num" id="mapSpd">0</div>
-      <div class="spd-lbl">km/h</div>
-    </div>
-
-    <div class="mappls-bottom-sheet" id="mainBottomSheet">
-      <div style="flex:1; overflow:hidden; padding-right:8px;">
-        <div class="eta-main" id="bottomEtaMain">Mappls Ready</div>
-        <div class="eta-sub" id="bottomEtaSub">Tap Petrol Pump, ATM, or search a place</div>
-      </div>
-      <div id="previewNavBtns" style="display:none; align-items:center;">
-        <button class="btn-start-nav" onclick="AndroidBridge.startNav()">▶ Start</button>
-        <button class="btn-exit-nav" onclick="AndroidBridge.stopNav()">Cancel</button>
-      </div>
-      <div id="activeNavBtns" style="display:none; align-items:center;">
-        <button class="btn-steps-nav" onclick="openStepsDrawer()">Steps</button>
-        <button class="btn-exit-nav" onclick="AndroidBridge.stopNav()">End</button>
-      </div>
-    </div>
-
-    <div class="nearby-sheet" id="nearbySheet">
-      <div class="nearby-head">
-        <b style="font-size:15px; color:#0F172A;" id="nearbyTitle">Nearby Results</b>
-        <button class="btn-exit-nav" style="padding:5px 10px; font-size:11px;" onclick="closeNearbySheet()">Close</button>
-      </div>
-      <div class="nearby-list" id="nearbyList"></div>
-    </div>
-
-    <div class="steps-drawer" id="stepsDrawer">
-      <div class="steps-header">
-        <h3 style="color:#00A8E8;">Turn-by-Turn Directions</h3>
-        <button class="btn-exit-nav" onclick="closeStepsDrawer()">Close</button>
-      </div>
-      <div class="steps-list" id="stepsList">
-        <div style="color:#64748B; font-size:13px;">Start navigation to see turn steps.</div>
-      </div>
-    </div>
-  </div>
-
-  <div id="pageStats" class="tab-page pad-page">
-    <div class="page-title">Ride Telemetry & GPX Log</div>
-    <div class="hero-speed">
-      <div class="hero-num" id="statBigSpd">0</div>
-      <div class="hero-lbl">CURRENT SPEED (KM/H)</div>
-    </div>
-    <div class="stats-grid">
-      <div class="stat-card"><div class="sc-val" id="statTripKm">0.00 km</div><div class="sc-lbl">TRIP DISTANCE</div></div>
-      <div class="stat-card"><div class="sc-val" id="statMoveTime">00:00</div><div class="sc-lbl">MOVING TIME</div></div>
-      <div class="stat-card"><div class="sc-val" id="statMaxSpd">0 km/h</div><div class="sc-lbl">MAX SPEED</div></div>
-      <div class="stat-card"><div class="sc-val" id="statAvgSpd">0 km/h</div><div class="sc-lbl">AVG SPEED</div></div>
-      <div class="stat-card"><div class="sc-val" id="statAlt">0 m</div><div class="sc-lbl">ALTITUDE</div></div>
-      <div class="stat-card"><div class="sc-val" id="statGpsAcc">-- m</div><div class="sc-lbl">GPS ACCURACY</div></div>
-    </div>
-    <button class="full-btn" onclick="AndroidBridge.resetTrip()" style="text-align:center; color:#F87171;">Reset Live Odometer</button>
-    <div class="page-title" style="margin-top:14px; font-size:16px;">Completed Rides (GPX Export)</div>
-    <div id="rideHistoryList"><div style="color:#94A3B8; font-size:12px;">Completed rides appear here automatically.</div></div>
-  </div>
-
-  <div id="pageHud" class="tab-page pad-page">
-    <div class="page-title">ESP32 Round HUD & Pairing</div>
-
-    <div class="setup-card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-        <div>
-          <div style="font-size:13px; font-weight:900;">Bluetooth Auto-Connect HUD</div>
-          <div style="font-size:11px; color:#4ADE80;" id="hudBleText">Tap Scan to find ESP32</div>
-        </div>
-        <button class="mappls-go-btn" onclick="AndroidBridge.scanBleDevices()">🔍 Scan</button>
-      </div>
-      <div style="font-size:11px; color:#38BDF8; margin-bottom:6px;" id="savedBleInfo">Saved HUD: None</div>
-      <div id="bleDeviceList" style="display:flex; flex-direction:column; gap:6px; margin-top:6px;">
-        <div style="font-size:11px; color:#94A3B8;">Pair once and MotoNav will auto-connect to your saved ESP32.</div>
-      </div>
-      <button class="full-btn" style="margin-top:8px; margin-bottom:0; padding:8px 10px; font-size:11px; text-align:center; color:#F87171;" onclick="AndroidBridge.forgetSavedBle()">Forget Saved Bluetooth Device</button>
-      <div style="font-size:11px; color:#FACC15; margin-top:8px;" id="hudMediaText">Media: None</div>
-      <div class="json-box" id="hudLastJson">Last Packet: None</div>
-    </div>
-
-    <div class="setup-card">
-      <div style="font-size:13px; font-weight:800;">Round HUD Cluster Skin</div>
-      <div class="skin-grid" id="skinGrid">
-        <button class="skin-btn active" onclick="selectSkin(0)">Pulsar Blue</button>
-        <button class="skin-btn" onclick="selectSkin(1)">Beeline Gold</button>
-        <button class="skin-btn" onclick="selectSkin(2)">KTM Orange</button>
-        <button class="skin-btn" onclick="selectSkin(3)">Ninja Green</button>
-        <button class="skin-btn" onclick="selectSkin(4)">Ducati Red</button>
-        <button class="skin-btn" onclick="selectSkin(5)">Stealth White</button>
-      </div>
-    </div>
-
-    <div class="setup-card">
-      <div style="font-size:13px; font-weight:800; margin-bottom:8px;">Clock Format, Speed Alert & Theme</div>
-      <div style="display:flex; gap:6px; margin-bottom:8px;">
-        <button class="dark-chip active" id="btn12h" onclick="setClockFormat(false)">12-Hr AM/PM</button>
-        <button class="dark-chip" id="btn24h" onclick="setClockFormat(true)">24-Hr</button>
-      </div>
-      <div style="display:flex; gap:6px; margin-bottom:8px;">
-        <button class="dark-chip" onclick="setSpeedLimit(60)">Limit 60</button>
-        <button class="dark-chip" onclick="setSpeedLimit(80)">Limit 80</button>
-        <button class="dark-chip" onclick="setSpeedLimit(100)">Limit 100</button>
-        <span style="font-size:12px; color:#38BDF8; align-self:center; margin-left:4px;" id="curLimitLbl">80 km/h</span>
-      </div>
-      <div style="display:flex; gap:6px;">
-        <button class="dark-chip" onclick="setThemeMode(0)">Auto Sunset</button>
-        <button class="dark-chip" onclick="setThemeMode(1)">Day</button>
-        <button class="dark-chip" onclick="setThemeMode(2)">Night</button>
-        <span style="font-size:12px; color:#4ADE80; align-self:center; margin-left:4px;" id="curThemeLbl">Auto</span>
-      </div>
-    </div>
-
-    <div class="setup-card">
-      <div style="font-size:13px; font-weight:800; margin-bottom:8px;">Bike Service Intervals & Done (km)</div>
-      <div class="srv-form-row">
-        <span>Chain Lube (Interval / Done)</span>
-        <div><input id="inChainInt" type="number" value="500"> / <input id="inChainDone" type="number" value="80"></div>
-      </div>
-      <div class="srv-form-row">
-        <span>Engine Oil (Interval / Done)</span>
-        <div><input id="inOilInt" type="number" value="3000"> / <input id="inOilDone" type="number" value="550"></div>
-      </div>
-      <div class="srv-form-row">
-        <span>Air Filter (Interval / Done)</span>
-        <div><input id="inFilterInt" type="number" value="6000"> / <input id="inFilterDone" type="number" value="600"></div>
-      </div>
-      <button class="full-btn blue" style="text-align:center; margin-top:4px; margin-bottom:0;" onclick="applyServiceDetails()">Save & Sync Service to HUD</button>
-    </div>
-
-    <button class="full-btn" onclick="AndroidBridge.grantPermissions()">1. Grant GPS, Bluetooth & Call Permissions</button>
-    <button class="full-btn" onclick="AndroidBridge.openNotificationAccess()">2. Enable WhatsApp & Media Notification Access</button>
-    <button class="full-btn" onclick="AndroidBridge.shareSosWhatsApp()">3. Share Live GPS Location via WhatsApp</button>
-  </div>
-
-  <div class="bottom-nav">
-    <button class="nav-item active" id="navMap" onclick="switchTab('pageMap', 'navMap')">
-      <span class="nav-icon">🗺️</span><span>Mappls</span>
-    </button>
-    <button class="nav-item" id="navStats" onclick="switchTab('pageStats', 'navStats')">
-      <span class="nav-icon">📊</span><span>Trips & GPX</span>
-    </button>
-    <button class="nav-item" id="navHud" onclick="switchTab('pageHud', 'navHud')">
-      <span class="nav-icon">🏍️</span><span>Round HUD</span>
-    </button>
-  </div>
-
-  <script>
-    let curSpeedLimit = 80, curNightMode = 0, curClock24h = false, curSkinIdx = 0;
-    let curWeatherStr = '--°C', srvLoadedOnce = false, lastStepsStr = "";
-    let currentLat = 22.5726, currentLon = 88.3639;
-
-    function updateMapClock() {
-      const now = new Date();
-      let hh = now.getHours();
-      let ampm = '';
-      if (!curClock24h) {
-        ampm = hh >= 12 ? ' PM' : ' AM';
-        hh = hh % 12;
-        if (hh === 0) hh = 12;
-      }
-      const hhStr = String(hh).padStart(2, '0');
-      const mmStr = String(now.getMinutes()).padStart(2, '0');
-      document.getElementById('mapClockTime').innerHTML = hhStr + '<span>:</span>' + mmStr + '<small style="font-size:10px;color:#38BDF8;">' + ampm + '</small>';
-      const datePart = now.toLocaleDateString(undefined, { weekday: 'short', day: '2-digit', month: 'short' }).toUpperCase();
-      document.getElementById('mapClockDate').innerText = datePart + ' • ' + curWeatherStr;
-    }
-    updateMapClock();
-    setInterval(updateMapClock, 1000);
-
-    function switchTab(pageId, navId) {
-      document.querySelectorAll('.tab-page').forEach(function(p) { p.classList.remove('active'); });
-      document.querySelectorAll('.nav-item').forEach(function(n) { n.classList.remove('active'); });
-      document.getElementById(pageId).classList.add('active');
-      document.getElementById(navId).classList.add('active');
-      AndroidBridge.setMapVisible(pageId === 'pageMap');
-      if (pageId === 'pageStats') renderRideHistory();
-    }
-
-    window.setFollowActive = function(active) {
-      document.getElementById('followBtn').classList.toggle('active', active);
-    };
-
-    function toggleMapTheme() {
-      const dark = AndroidBridge.toggleMapTheme();
-      document.getElementById('themeFab').classList.toggle('active', dark);
-    }
-
-    function toggle3DTilt() {
-      const on = AndroidBridge.toggle3DTilt();
-      document.getElementById('tiltBtn').classList.toggle('active', on);
-    }
-
-    function recenterCamera() {
-      document.getElementById('followBtn').classList.add('active');
-      AndroidBridge.recenterCamera();
-    }
-
-    function toggleVoice() {
-      const on = AndroidBridge.toggleVoice();
-      const btn = document.getElementById('voiceBtn');
-      btn.innerText = on ? '🔊' : '🔇';
-      btn.classList.toggle('active', on);
-    }
-
-    window.showNearbySheet = function(title, items) {
-      document.getElementById('nearbyTitle').innerText = title;
-      const list = document.getElementById('nearbyList');
-      list.innerHTML = items.map(function(it) {
-        const safeName = (it.name || title).replace(/'/g, '');
-        return '<div class="nearby-row">' +
-          '<div style="flex:1;overflow:hidden;">' +
-            '<div style="font-size:13.5px;font-weight:800;color:#0F172A;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + safeName + '</div>' +
-            '<div style="font-size:11px;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + (it.sub || '') + '</div>' +
-          '</div>' +
-          '<div style="text-align:right;flex-shrink:0;">' +
-            '<div style="font-size:11.5px;font-weight:800;color:#0284C7;margin-bottom:3px;">' + (it.dist || '') + '</div>' +
-            '<button class="mappls-go-btn" style="padding:5px 11px;font-size:11px;" onclick="pickNearby(' + it.lat + ',' + it.lon + ',\'' + safeName + '\')">Route</button>' +
-          '</div>' +
-        '</div>';
-      }).join('');
-      document.getElementById('nearbySheet').style.display = 'flex';
-    };
-
-    function closeNearbySheet() {
-      document.getElementById('nearbySheet').style.display = 'none';
-    }
-
-    function pickNearby(lat, lon, name) {
-      closeNearbySheet();
-      document.getElementById('quickDestBox').value = name;
-      AndroidBridge.routeToPin(lat, lon, name);
-    }
-
-    function selectSkin(idx) {
-      curSkinIdx = idx;
-      document.querySelectorAll('#skinGrid .skin-btn').forEach(function(b, i) { b.classList.toggle('active', i === idx); });
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
-    }
-
-    function setClockFormat(is24h) {
-      curClock24h = is24h;
-      document.getElementById('btn12h').classList.toggle('active', !is24h);
-      document.getElementById('btn24h').classList.toggle('active', is24h);
-      updateMapClock();
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
-    }
-
-    function setSpeedLimit(lim) {
-      curSpeedLimit = lim;
-      document.getElementById('curLimitLbl').innerText = lim + ' km/h';
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
-    }
-
-    function setThemeMode(mode) {
-      curNightMode = mode;
-      const names = ['Auto', 'Day', 'Night'];
-      document.getElementById('curThemeLbl').innerText = names[mode];
-      AndroidBridge.saveSettings(curSpeedLimit, curNightMode, curClock24h, curSkinIdx);
-    }
-
-    function applyServiceDetails() {
-      const cInt = parseInt(document.getElementById('inChainInt').value) || 500;
-      const cDone = parseFloat(document.getElementById('inChainDone').value) || 0;
-      const oInt = parseInt(document.getElementById('inOilInt').value) || 3000;
-      const oDone = parseFloat(document.getElementById('inOilDone').value) || 0;
-      const fInt = parseInt(document.getElementById('inFilterInt').value) || 6000;
-      const fDone = parseFloat(document.getElementById('inFilterDone').value) || 0;
-      AndroidBridge.saveServiceDetails(cInt, cDone, oInt, oDone, fInt, fDone);
-      alert('Service intervals synced to your Round HUD!');
-    }
-
-    function setHomeLocation() {
-      try {
-        const pin = JSON.parse(AndroidBridge.getSelectedPin() || '{}');
-        if (pin && pin.lat && pin.lon && (pin.lat !== 0 || pin.lon !== 0)) {
-          const lbl = pin.label || 'Home Pin';
-          AndroidBridge.savePlace('Home', pin.lat, pin.lon, lbl);
-          alert('Home saved to selected pin: ' + lbl);
-          return;
-        }
-      } catch (e) {}
-      AndroidBridge.savePlace('Home', currentLat, currentLon, 'Current GPS Home');
-      alert('Home saved to current GPS location.');
-    }
-
-    function goHomeLocation() {
-      const saved = JSON.parse(AndroidBridge.getSavedPlaces() || '{}');
-      if (saved['Home']) {
-        const p = saved['Home'];
-        AndroidBridge.routeToPin(p.lat, p.lon, 'Home: ' + p.label);
-      } else {
-        setHomeLocation();
-      }
-    }
-
-    function renderRideHistory() {
-      const arr = JSON.parse(AndroidBridge.getRideHistory() || '[]');
-      const box = document.getElementById('rideHistoryList');
-      if (arr.length === 0) {
-        box.innerHTML = '<div style="color:#94A3B8; font-size:12px;">No recorded rides yet. Complete a ride to save GPX.</div>';
-        return;
-      }
-      box.innerHTML = arr.map(function(r) {
-        return '<div class="ride-card"><div><b>' + r.title + '</b><div style="font-size:11px;color:#94A3B8;">' + r.date + ' • ' + r.km + ' km • ' + r.mins + ' min</div></div><button class="gpx-btn" onclick="AndroidBridge.exportGpx(' + r.id + ')">GPX</button></div>';
-      }).join('');
-    }
-
-    function toggleFromToCard(show) {
-      document.getElementById('quickSearchPill').style.display = show ? 'none' : 'flex';
-      document.getElementById('fromToCard').style.display = show ? 'flex' : 'none';
-      document.getElementById('sugBox').style.display = 'none';
-    }
-
-    function clearSearchInput() {
-      document.getElementById('quickDestBox').value = '';
-      document.getElementById('clearSearchBtn').style.display = 'none';
-      document.getElementById('sugBox').style.display = 'none';
-    }
-
-    let searchTimer = null;
-    function onTypeSearch(q) {
-      document.getElementById('clearSearchBtn').style.display = (q && q.length > 0) ? 'block' : 'none';
-      clearTimeout(searchTimer);
-      const box = document.getElementById('sugBox');
-      if (!q || q.trim().length < 2) { box.style.display = 'none'; return; }
-      searchTimer = setTimeout(function() {
-        try {
-          const raw = AndroidBridge.searchPlaces(q);
-          const list = JSON.parse(raw || '[]');
-          if (!list || list.length === 0) { box.style.display = 'none'; return; }
-          box.innerHTML = list.map(function(item) {
-            const safeName = (item.name || 'Location').replace(/'/g, '');
-            return '<div class="sug-item"><div style="flex:1;" onclick="selectSuggestion(' + item.lat + ',' + item.lon + ',\'' + safeName + '\')"><b>📍 ' + safeName + '</b><div class="sug-sub">' + (item.sub || '') + '</div></div><button class="sug-stop-btn" onclick="addStopSuggestion(' + item.lat + ',' + item.lon + ',\'' + safeName + '\')">+ Stop</button></div>';
-          }).join('');
-          box.style.display = 'flex';
-        } catch (e) {}
-      }, 240);
-    }
-
-    function selectSuggestion(lat, lon, name) {
-      document.getElementById('sugBox').style.display = 'none';
-      document.getElementById('quickDestBox').value = name;
-      AndroidBridge.routeToPin(lat, lon, name);
-    }
-
-    function addStopSuggestion(lat, lon, name) {
-      document.getElementById('sugBox').style.display = 'none';
-      AndroidBridge.addStop(lat, lon, name);
-    }
-
-    function startQuickSearch() {
-      document.getElementById('sugBox').style.display = 'none';
-      const q = document.getElementById('quickDestBox').value;
-      if (q) AndroidBridge.planRoute('My Location', q);
-    }
-
-    function startFromTo() {
-      document.getElementById('sugBox').style.display = 'none';
-      const f = document.getElementById('fromBox').value;
-      const t = document.getElementById('toBox').value;
-      if (t) AndroidBridge.planRoute(f, t);
-    }
-
-    function openStepsDrawer() { document.getElementById('stepsDrawer').style.display = 'flex'; }
-    function closeStepsDrawer() { document.getElementById('stepsDrawer').style.display = 'none'; }
-
-    window.updateTelemetry = function(d) {
-      if (d.lat && d.lon) {
-        currentLat = d.lat;
-        currentLon = d.lon;
-      }
-      document.getElementById('mapSpd').innerText = d.speed;
-      document.getElementById('statBigSpd').innerText = d.speed;
-      document.getElementById('statTripKm').innerText = d.tripKm + ' km';
-      document.getElementById('statMoveTime').innerText = d.moveTime;
-      document.getElementById('statMaxSpd').innerText = d.maxSpeed + ' km/h';
-      document.getElementById('statAvgSpd').innerText = d.avgSpeed + ' km/h';
-      document.getElementById('statAlt').innerText = d.alt + ' m';
-      document.getElementById('statGpsAcc').innerText = d.acc > 0 ? d.acc + ' m' : 'Searching';
-      document.getElementById('savedBleInfo').innerText = d.savedAddr ? ('Saved HUD: ' + d.savedAddr + ' (Auto-Connect ON)') : 'Saved HUD: None';
-
-      if (d.weather) curWeatherStr = d.weather;
-      curClock24h = Boolean(d.clock24h);
-      document.getElementById('btn12h').classList.toggle('active', !curClock24h);
-      document.getElementById('btn24h').classList.toggle('active', curClock24h);
-
-      if (typeof d.skinIdx === 'number') {
-        curSkinIdx = d.skinIdx;
-        document.querySelectorAll('#skinGrid .skin-btn').forEach(function(b, i) { b.classList.toggle('active', i === curSkinIdx); });
-      }
-
-      if (!srvLoadedOnce && d.cInt) {
-        srvLoadedOnce = true;
-        document.getElementById('inChainInt').value = d.cInt;
-        document.getElementById('inChainDone').value = d.cDone;
-        document.getElementById('inOilInt').value = d.oInt;
-        document.getElementById('inOilDone').value = d.oDone;
-        document.getElementById('inFilterInt').value = d.fInt;
-        document.getElementById('inFilterDone').value = d.fDone;
-      }
-
-      document.getElementById('speedCircle').classList.toggle('overspeed', d.speed > d.speedLimit);
-      document.getElementById('hudBleText').innerText = d.ble + ' • Weather: ' + (d.weather || '--');
-      document.getElementById('hudMediaText').innerText = d.media ? ('Playing: ' + d.media) : 'Media: None';
-      document.getElementById('hudLastJson').innerText = 'Last Packet: ' + d.lastJson;
-
-      if (d.bleDevices) {
-        try {
-          const devs = JSON.parse(d.bleDevices);
-          devs.sort(function(a, b) { return (b.isMotoNav ? 1 : 0) - (a.isMotoNav ? 1 : 0) || (b.rssi - a.rssi); });
-          const box = document.getElementById('bleDeviceList');
-          if (devs.length === 0) {
-            box.innerHTML = '<div style="font-size:11px; color:#94A3B8;">' + (d.savedAddr ? ('Auto-reconnecting to ' + d.savedAddr + '...') : 'No devices found yet. Ensure BT is ON on ESP32 and tap Scan.') + '</div>';
-          } else {
-            box.innerHTML = devs.map(function(dev) {
-              const isConn = (d.connectedAddr === dev.address);
-              const isSaved = (d.savedAddr && d.savedAddr.toLowerCase() === dev.address.toLowerCase());
-              const badge = dev.isMotoNav ? '🏍️ ' : '📶 ';
-              const btnHtml = isConn
-                ? '<button class="btn-exit-nav" style="padding:6px 10px;font-size:11px;" onclick="AndroidBridge.disconnectBleDevice()">Disconnect</button>'
-                : '<button class="btn-start-nav" style="padding:6px 12px;font-size:11px;margin:0;" onclick="AndroidBridge.connectBleDevice(\'' + dev.address + '\')">Connect</button>';
-              return '<div style="background:#0F172A;border:1px solid ' + (dev.isMotoNav ? '#38BDF8' : '#334155') + ';border-radius:12px;padding:9px 11px;display:flex;justify-content:space-between;align-items:center;">' +
-                '<div><div style="font-size:13px;font-weight:800;color:#FFF;">' + badge + dev.name + (isSaved ? ' ★' : '') + '</div>' +
-                '<div style="font-size:10px;color:#94A3B8;">' + dev.address + ' • Signal ' + dev.rssi + ' dBm</div></div>' + btnHtml + '</div>';
-            }).join('');
-          }
-        } catch (e) {}
-      }
-
-      const wps = JSON.parse(d.waypoints || '[]');
-      document.getElementById('skipWpBtn').style.display = wps.length > 1 ? 'block' : 'none';
-
-      if (d.active) {
-        document.getElementById('idleSearchWrap').style.display = 'none';
-        document.getElementById('activeTurnBanner').style.display = 'flex';
-        document.getElementById('previewNavBtns').style.display = 'none';
-        document.getElementById('activeNavBtns').style.display = 'flex';
-
-        const parts = (d.turn || '200 m • Route').split('•');
-        document.getElementById('bannerDist').innerText = (parts[0] || '').trim();
-        document.getElementById('bannerRoad').innerText = (parts[1] || d.routeTitle || 'Navigating').trim();
-        document.getElementById('bottomEtaMain').innerText = d.eta || d.navStatus;
-        document.getElementById('bottomEtaSub').innerText = (d.routeTitle || 'Active Route') + ' • ESP32: ' + d.ble;
-      } else if (d.preview) {
-        document.getElementById('idleSearchWrap').style.display = 'flex';
-        document.getElementById('activeTurnBanner').style.display = 'none';
-        document.getElementById('previewNavBtns').style.display = 'flex';
-        document.getElementById('activeNavBtns').style.display = 'none';
-
-        document.getElementById('bottomEtaMain').innerText = d.eta || 'Route Preview';
-        document.getElementById('bottomEtaSub').innerText = d.routeTitle || 'Tap Start to begin';
-      } else {
-        document.getElementById('idleSearchWrap').style.display = 'flex';
-        document.getElementById('activeTurnBanner').style.display = 'none';
-        document.getElementById('previewNavBtns').style.display = 'none';
-        document.getElementById('activeNavBtns').style.display = 'none';
-
-        document.getElementById('bottomEtaMain').innerText = d.navStatus;
-        if (d.mapErr) {
-          document.getElementById('bottomEtaSub').innerText = d.mapErr;
-        } else {
-          document.getElementById('bottomEtaSub').innerText = d.hasGps ? ('GPS Lock (' + d.acc + 'm) • ESP32: ' + d.ble) : ('Waiting for GPS • ESP32: ' + d.ble);
-        }
-      }
-
-      if (d.steps && d.steps !== lastStepsStr) {
-        lastStepsStr = d.steps;
-        try {
-          const arr = JSON.parse(d.steps);
-          const list = document.getElementById('stepsList');
-          if (arr.length > 0) {
-            list.innerHTML = arr.map(function(s) {
-              return '<div class="step-item"><span><b>' + s.dir + '</b> • ' + s.road + '</span><span style="color:#0284C7;font-weight:800;">' + s.dist + '</span></div>';
-            }).join('');
-          }
-        } catch (e) {}
-      }
-    };
-  </script>
-</body>
-</html>
-""".trimIndent()
 }
