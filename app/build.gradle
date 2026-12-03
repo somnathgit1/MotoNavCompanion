@@ -4,41 +4,48 @@ plugins {
 }
 
 android {
-    namespace = "com.motonav.bridge"
-    compileSdk = 34
+    namespace 'com.motonav.bridge'
+    compileSdk 34
 
     defaultConfig {
-        applicationId = "com.motonav.bridge"
-        minSdk = 24
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        applicationId "com.motonav.bridge"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
     }
 
     signingConfigs {
-        create("motonavFixed") {
-            val ksFile = rootProject.file("motonav.keystore")
+        motonavFixed {
+            def ksFile = rootProject.file("motonav.keystore")
             if (ksFile.exists()) {
-                storeFile = ksFile
-                storePassword = "motonav123"
-                keyAlias = "motonav"
-                keyPassword = "motonav123"
+                storeFile ksFile
+                storePassword "motonav123"
+                keyAlias "motonav"
+                keyPassword "motonav123"
             }
         }
     }
 
     buildTypes {
-        getByName("debug") {
+        debug {
             if (rootProject.file("motonav.keystore").exists()) {
-                signingConfig = signingConfigs.getByName("motonavFixed")
+                signingConfig signingConfigs.motonavFixed
+            }
+        }
+        release {
+            minifyEnabled false
+            if (rootProject.file("motonav.keystore").exists()) {
+                signingConfig signingConfigs.motonavFixed
             }
         }
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
     }
+
     kotlinOptions {
         jvmTarget = "1.8"
     }
