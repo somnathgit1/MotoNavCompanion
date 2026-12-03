@@ -4,32 +4,16 @@ plugins {
 }
 
 android {
-    namespace 'com.motonav.bridge'
-    compileSdk 34
+    namespace = "com.motonav.bridge"
+    compileSdk = 34
 
     defaultConfig {
-        applicationId "com.motonav.bridge"
-        minSdk 26
-        targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        applicationId = "com.motonav.bridge"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
     }
-
-    buildTypes {
-        release {
-            minifyEnabled false
-        }
-    }
-
-    compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = '17'
-    }
-
 
     signingConfigs {
         create("motonavFixed") {
@@ -49,14 +33,20 @@ android {
                 signingConfig = signingConfigs.getByName("motonavFixed")
             }
         }
-        getByName("release") {
-            isMinifyEnabled = false
-            if (rootProject.file("motonav.keystore").exists()) {
-                signingConfig = signingConfigs.getByName("motonavFixed")
-            }
-        }
     }
 
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+    kotlinOptions {
+        jvmTarget = "1.8"
+    }
+}
+
+dependencies {
+    implementation("com.mappls.sdk:mappls-android-sdk:8.2.1")
+    // keep your existing AndroidX / Material / Kotlin dependencies here
 }
 
 dependencies {
