@@ -773,55 +773,58 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
-        val acc = if (location.hasAccuracy()) location.accuracy else 999f
-        liveAccuracyMeters = acc.roundToInt()
+    val acc = if (location.hasAccuracy()) location.accuracy else 999f
+    liveAccuracyMeters = acc.roundToInt()
 
-        // Reject noisy indoor/cell-tower fixes so stationary drift never adds trip/service km
-        if (acc > 30f) return
+    // Strict filter: require solid GPS accuracy (<= 15 m) to reject indoor/cell/multipath drift
+    if (acc > 15f) return
 
-        val rawSpeedMps = if (location.hasSpeed()) location.speed else 0f
-        liveSpeedKmh = if (rawSpeedMps >= 0.8f) (rawSpeedMps * 3.6f).roundToInt() else 0
-        if (liveSpeedKmh > maxSpeedKmh) maxSpeedKmh = liveSpeedKmh
+    val rawSpeedMps = if (location.hasSpeed()) location.speed else 0f
+    // Treat speeds below 1.4 m/s (~5 km/h) as stationary/walking noise
+    val isMoving = rawSpeedMps >= 1.4f
+    liveSpeedKmh = if (isMoving) (rawSpeedMps * 3.6f).roundToInt() else 0
+    if (liveSpeedKmh > maxSpeedKmh) maxSpeedKmh = liveSpeedKmh
 
-        val prevLoc = Location("").apply { latitude = prevLat; longitude = prevLon }
-        val movedMeters = if (hasRealGps && prevLat != 0.0) prevLoc.distanceTo(location) else 0f
+    val prevLoc = Location("").apply { latitude = prevLat; longitude = prevLon }
+    val movedMeters = if (hasRealGps && prevLat != 0.0) prevLoc.distanceTo(location) else 0f
 
-        // Only count real movement (speed >= 3.6 km/h and displacement 2.5m..250m)
-        if (hasRealGps && rawSpeedMps >= 1.0f && movedMeters in 2.5f..250f && acc <= 25f) {
-            tripDistanceMeters += movedMeters
-            val stepKm = movedMeters / 1000.0
-            chainDoneKm += stepKm
-            oilDoneKm += stepKm
-            filterDoneKm += stepKm
-            persistServiceCounters()
+    // Only add trip & service distance when actually moving (>= 5 km/h), accurate (<= 15 m),
+    // and displaced between 4 m and 250 m (blocks single-step GPS jumps)
+    if (hasRealGps && isMoving && movedMeters in 4.0f..250f && acc <= 15f) {
+        tripDistanceMeters += movedMeters
+        val stepKm = movedMeters / 1000.0
+        chainDoneKm += stepKm
+        oilDoneKm += stepKm
+        filterDoneKm += stepKm
+        persistServiceCounters()
 
-            val targetBearing = if (location.hasBearing() && location.bearing != 0f) {
-                location.bearing
-            } else {
-                (prevLoc.bearingTo(location) + 360f) % 360f
-            }
-            liveBearing = smoothBearing(liveBearing, targetBearing, 0.35f)
-
-            prevLat = location.latitude
-            prevLon = location.longitude
-            if (isRouteActive) {
-                recordedTrack.add(Triple(location.latitude, location.longitude, System.currentTimeMillis()))
-            }
-        } else if (!hasRealGps) {
-            prevLat = location.latitude
-            prevLon = location.longitude
+        val targetBearing = if (location.hasBearing() && location.bearing != 0f) {
+            location.bearing
+        } else {
+            (prevLoc.bearingTo(location) + 360f) % 360f
         }
+        liveBearing = smoothBearing(liveBearing, targetBearing, 0.30f)
 
-        liveLat = location.latitude
-        liveLon = location.longitude
-        liveAltMeters = if (location.hasAltitude()) location.altitude.roundToInt() else 0
-        hasRealGps = true
-
-        fetchLiveWeatherIfNeeded(false)
+        prevLat = location.latitude
+        prevLon = location.longitude
         if (isRouteActive) {
-            updateBuiltInRouteProgress()
+            recordedTrack.add(Triple(location.latitude, location.longitude, System.currentTimeMillis()))
         }
+    } else if (!hasRealGps) {
+        prevLat = location.latitude
+        prevLon = location.longitude
     }
+
+    liveLat = location.latitude
+    liveLon = location.longitude
+    liveAltMeters = if (location.hasAltitude()) location.altitude.roundToInt() else 0
+    hasRealGps = true
+
+    fetchLiveWeatherIfNeeded(false)
+    if (isRouteActive) {
+        updateBuiltInRouteProgress()
+    }
+}
 
     fun routeToCoordinates(targetLat: Double, targetLon: Double, label: String, autoStart: Boolean = false) {
         selectedPinLat = targetLat

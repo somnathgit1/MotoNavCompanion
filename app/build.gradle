@@ -29,6 +29,34 @@ android {
     kotlinOptions {
         jvmTarget = '17'
     }
+
+
+    signingConfigs {
+        create("motonavFixed") {
+            val ksFile = rootProject.file("motonav.keystore")
+            if (ksFile.exists()) {
+                storeFile = ksFile
+                storePassword = "motonav123"
+                keyAlias = "motonav"
+                keyPassword = "motonav123"
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (rootProject.file("motonav.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("motonavFixed")
+            }
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            if (rootProject.file("motonav.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("motonavFixed")
+            }
+        }
+    }
+
 }
 
 dependencies {
