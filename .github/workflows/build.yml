@@ -1,9 +1,9 @@
-- name: Build Debug APK
-    run: gradle assembleDebug --stacktrace
+name: Build MotoNav Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
@@ -36,28 +36,15 @@ jobs:
       - name: Generate Fixed Keystore on First Run
         if: steps.keystore.outputs.cache-hit != 'true'
         run: |
-          keytool -genkeypair -v \
-            -keystore motonav.keystore \
-            -alias motonav \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass motonav123 \
-            -keypass motonav123 \
-            -dname "CN=MotoNav, OU=Mobile, O=MotoNav, L=Kolkata, ST=WB, C=IN"
+          keytool -genkeypair -v -keystore motonav.keystore -alias motonav -keyalg RSA -keysize 2048 -validity 10000 -storepass motonav123 -keypass motonav123 -dname "CN=MotoNav, OU=Mobile, O=MotoNav, L=Kolkata, ST=WB, C=IN"
 
       - name: Print Fixed SHA-1 & SHA-256 for Mappls Console
         run: |
           echo "=== COPY THIS SHA-1 TO MAPPLS CONSOLE ==="
           keytool -list -v -keystore motonav.keystore -alias motonav -storepass motonav123 | grep -E "SHA1:|SHA256:"
 
-      - name: Generate Gradle Wrapper if Missing & Build APK
-        run: |
-          if [ ! -f ./gradlew ]; then
-            gradle wrapper --gradle-version 8.7 --distribution-type bin
-          fi
-          chmod +x gradlew
-          ./gradlew assembleDebug
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload MotoNav APK
         uses: actions/upload-artifact@v4
