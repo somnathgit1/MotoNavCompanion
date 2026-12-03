@@ -24,27 +24,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.mappls.sdk.geojson.Point
 import com.mappls.sdk.maps.MapView
 import com.mappls.sdk.maps.Mappls
 import com.mappls.sdk.maps.MapplsMap
 import com.mappls.sdk.maps.OnMapReadyCallback
 import com.mappls.sdk.maps.Style
-import com.mappls.sdk.maps.annotations.Marker
-import com.mappls.sdk.maps.annotations.MarkerOptions
-import com.mappls.sdk.maps.annotations.Polyline
-import com.mappls.sdk.maps.annotations.PolylineOptions
-import com.mappls.sdk.maps.camera.CameraPosition
-import com.mappls.sdk.maps.camera.CameraUpdateFactory
-import com.mappls.sdk.maps.geometry.LatLng
-import com.mappls.sdk.maps.geometry.LatLngBounds
 import com.mappls.sdk.maps.location.LocationComponentActivationOptions
 import com.mappls.sdk.maps.location.modes.CameraMode
 import com.mappls.sdk.maps.location.modes.RenderMode
-import com.mappls.sdk.services.api.autosuggest.MapplsAutoSuggest
-import com.mappls.sdk.services.api.autosuggest.MapplsAutosuggestManager
-import com.mappls.sdk.services.api.nearby.MapplsNearby
-import com.mappls.sdk.services.api.nearby.MapplsNearbyManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -54,15 +41,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     private lateinit var mapView: MapView
     private var mapplsMap: MapplsMap? = null
-    private var activePolyline: Polyline? = null
-    private var destMarker: Marker? = null
-    private val poiMarkers = mutableListOf<Marker>()
 
     private var isDarkStyle = false
     private var is3DTilt = true
     private var autoFollow = true
     private var initialCentered = false
-    private var lastPolyStr = ""
 
     private lateinit var overlayWebView: WebView
     private val handler = Handler(Looper.getMainLooper())
@@ -82,36 +65,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     inner class MotoBridgeJS {
         @JavascriptInterface
         fun searchPlaces(query: String): String {
-            val q = query.trim()
-            if (q.length < 2) return "[]"
-            val lat = if (MotoNavBridgeService.liveLat != 0.0) MotoNavBridgeService.liveLat else 22.5726
-            val lon = if (MotoNavBridgeService.liveLon != 0.0) MotoNavBridgeService.liveLon else 88.3639
-
-            try {
-                val request = MapplsAutoSuggest.builder()
-                    .query(q)
-                    .setLocation(lat, lon)
-                    .build()
-                val response = MapplsAutosuggestManager.newInstance(request).executeCall()
-                val list = response?.body()?.suggestedLocations
-                if (!list.isNullOrEmpty()) {
-                    val out = JSONArray()
-                    for (item in list.take(12)) {
-                        val pLat = item.latitude ?: continue
-                        val pLon = item.longitude ?: continue
-                        out.put(JSONObject().apply {
-                            put("name", item.placeName ?: q)
-                            put("sub", item.placeAddress ?: "")
-                            put("lat", pLat)
-                            put("lon", pLon)
-                            put("eLoc", item.mapplsPin ?: "")
-                        })
-                    }
-                    if (out.length() > 0) return out.toString()
-                }
-            } catch (_: Throwable) {}
-
-            return MotoNavBridgeService.instance?.searchSuggestionsNative(q) ?: "[]"
+            return MotoNavBridgeService.instance?.searchSuggestionsNative(query) ?: "[]"
         }
 
         @JavascriptInterface
@@ -122,23 +76,17 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             Thread {
                 val results = JSONArray()
                 try {
-                    val req = MapplsNearby.builder()
-                        .setLocation(lat, lon)
-                        .keyword(keyword)
-                        .radius(5000)
-                        .build()
-                    val resp = MapplsNearbyManager.newInstance(req).executeCall()
-                    val locations = resp?.body()?.suggestedLocations
-                    if (!locations.isNullOrEmpty()) {
-                        for (loc in locations.take(6)) {
-                            val pLat = loc.latitude ?: continue
-                            val pLon = loc.longitude ?: continue
-                            val distM = loc.distance ?: 0L
-                            val distStr = if (distM >= 1000) String.format(Locale.US, "%.1f km", distM / 1000.0) else "${distM} m"
+                    val raw = MotoNavBridgeService.instance?.searchSuggestionsNative("$keyword near $lat,$lon") ?: "[]"
+                    val arr = JSONArray(raw)
+                    for (i in 0 until minOf(arr.length(), 6)) {
+                        val item = arr.getJSONObject(i)
+                        val pLat = item.optDouble("lat", Double.NaN)
+                        val pLon = item.optDouble("lon", Double.NaN)
+                        if (!pLat.isNaN() && !pLon.isNaN()) {
                             results.put(JSONObject().apply {
-                                put("name", loc.placeName ?: title)
-                                put("sub", loc.placeAddress ?: "")
-                                put("dist", distStr)
+                                put("name", item.optString("name", title))
+                                put("sub", item.optString("sub", ""))
+                                put("dist", item.optString("dist", "Nearby"))
                                 put("lat", pLat)
                                 put("lon", pLon)
                             })
@@ -148,15 +96,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
                 runOnUiThread {
                     if (results.length() > 0) {
-                        showNearbyPinsOnMap(results)
                         val js = "window.showNearbySheet(" + JSONObject.quote(title) + ", " + results.toString() + ");"
                         overlayWebView.evaluateJavascript(js, null)
+                    } else if (keyword.contains("petrol", true) || keyword.contains("fuel", true)) {
+                        MotoNavBridgeService.instance?.findNearestPetrolPump(autoStart = false)
                     } else {
-                        if (keyword.equals("petrol pump", true)) {
-                            MotoNavBridgeService.instance?.findNearestPetrolPump(autoStart = false)
-                        } else {
-                            MotoNavBridgeService.instance?.findNearestAtm(autoStart = false)
-                        }
+                        MotoNavBridgeService.instance?.findNearestAtm(autoStart = false)
                     }
                 }
             }.start()
@@ -172,10 +117,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         fun routeToPin(lat: Double, lon: Double, label: String) {
             ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
             MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label, autoStart = false)
-            runOnUiThread {
-                clearPoiMarkers()
-                updateDestPin(LatLng(lat, lon), label)
-            }
         }
 
         @JavascriptInterface
@@ -207,7 +148,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         @JavascriptInterface
         fun stopNav() {
             MotoNavBridgeService.instance?.stopBuiltInNavigation(true)
-            runOnUiThread { clearRouteVisuals() }
         }
 
         @JavascriptInterface
@@ -222,7 +162,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             runOnUiThread {
                 val map = mapplsMap ?: return@runOnUiThread
                 try {
-                    map.setMapplsStyle(if (isDarkStyle) "standard-night" else "standard-day")
+                    map.setStyle(if (isDarkStyle) Style.DARK else Style.MAPPLS_STYLE)
                 } catch (_: Throwable) {}
             }
             return isDarkStyle
@@ -231,16 +171,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         @JavascriptInterface
         fun toggle3DTilt(): Boolean {
             is3DTilt = !is3DTilt
-            runOnUiThread {
-                val map = mapplsMap ?: return@runOnUiThread
-                val pos = CameraPosition.Builder()
-                    .target(LatLng(MotoNavBridgeService.liveLat, MotoNavBridgeService.liveLon))
-                    .zoom(if (is3DTilt) 17.0 else 15.5)
-                    .tilt(if (is3DTilt) 55.0 else 0.0)
-                    .bearing(if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0)
-                    .build()
-                map.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 450)
-            }
+            runOnUiThread { recenterMapCamera() }
             return is3DTilt
         }
 
@@ -483,7 +414,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                         put("waypoints", MotoNavBridgeService.waypointsListJson)
                     }
                     overlayWebView.evaluateJavascript("window.updateTelemetry(" + payload.toString() + ");", null)
-                    syncNativeMapWithTelemetry()
+                    syncCameraFromTelemetry()
                 }
                 handler.postDelayed(this, 900L)
             }
@@ -492,35 +423,29 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     override fun onMapReady(map: MapplsMap) {
         this.mapplsMap = map
-
-        map.cameraPosition = CameraPosition.Builder()
-            .target(LatLng(22.5726, 88.3639))
-            .zoom(15.5)
-            .tilt(55.0)
-            .build()
-
-        map.uiSettings?.apply {
-            isCompassEnabled = false
-            isLogoEnabled = true
-        }
-
-        map.addOnCameraMoveStartedListener { reason ->
-            if (reason == MapplsMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
-                autoFollow = false
-                overlayWebView.evaluateJavascript("window.setFollowActive(false);", null)
+        try {
+            map.uiSettings?.apply {
+                isCompassEnabled = false
+                isLogoEnabled = true
             }
-        }
-
-        map.addOnMapClickListener { point ->
-            clearPoiMarkers()
-            updateDestPin(point, "Pinned Location")
-            MotoNavBridgeService.instance?.routeToCoordinates(point.latitude, point.longitude, "Pinned Location", autoStart = false)
-            true
-        }
-
-        map.getStyle { style ->
-            enableLocationPuck(style)
-        }
+            map.addOnCameraMoveStartedListener { reason ->
+                if (reason == MapplsMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                    autoFollow = false
+                    overlayWebView.evaluateJavascript("window.setFollowActive(false);", null)
+                }
+            }
+            map.addOnMapClickListener { point ->
+                try {
+                    val latField = point.javaClass.getField("latitude")
+                    val lonField = point.javaClass.getField("longitude")
+                    val pLat = latField.getDouble(point)
+                    val pLon = lonField.getDouble(point)
+                    MotoNavBridgeService.instance?.routeToCoordinates(pLat, pLon, "Pinned Location", autoStart = false)
+                } catch (_: Throwable) {}
+                true
+            }
+            map.getStyle { style -> enableLocationPuck(style) }
+        } catch (_: Throwable) {}
     }
 
     override fun onMapError(errorCode: Int, errorMessage: String?) {
@@ -531,74 +456,17 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     private fun enableLocationPuck(style: Style) {
         val map = mapplsMap ?: return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
-
-        val options = LocationComponentActivationOptions.builder(this, style)
-            .useDefaultLocationEngine(true)
-            .build()
-
-        map.locationComponent.apply {
-            activateLocationComponent(options)
-            isLocationComponentEnabled = true
-            cameraMode = CameraMode.TRACKING_GPS
-            renderMode = RenderMode.GPS
-        }
-    }
-
-    private fun clearPoiMarkers() {
-        val map = mapplsMap ?: return
-        for (m in poiMarkers) {
-            map.removeMarker(m)
-        }
-        poiMarkers.clear()
-    }
-
-    private fun showNearbyPinsOnMap(results: JSONArray) {
-        val map = mapplsMap ?: return
-        clearPoiMarkers()
-        val bounds = LatLngBounds.Builder()
-        var added = 0
-        if (MotoNavBridgeService.liveLat != 0.0 && MotoNavBridgeService.liveLon != 0.0) {
-            bounds.include(LatLng(MotoNavBridgeService.liveLat, MotoNavBridgeService.liveLon))
-            added++
-        }
-        for (i in 0 until results.length()) {
-            val item = results.getJSONObject(i)
-            val ll = LatLng(item.getDouble("lat"), item.getDouble("lon"))
-            val marker = map.addMarker(
-                MarkerOptions()
-                    .position(ll)
-                    .title(item.optString("name"))
-                    .snippet(item.optString("dist"))
-            )
-            poiMarkers.add(marker)
-            bounds.include(ll)
-            added++
-        }
-        if (added >= 2) {
-            autoFollow = false
-            overlayWebView.evaluateJavascript("window.setFollowActive(false);", null)
-            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 120, 260, 120, 280), 750)
-        }
-    }
-
-    private fun updateDestPin(point: LatLng, label: String) {
-        val map = mapplsMap ?: return
-        destMarker?.let { map.removeMarker(it) }
-        destMarker = map.addMarker(
-            MarkerOptions()
-                .position(point)
-                .title(label)
-        )
-    }
-
-    private fun clearRouteVisuals() {
-        val map = mapplsMap ?: return
-        activePolyline?.let { map.removePolyline(it) }
-        activePolyline = null
-        destMarker?.let { map.removeMarker(it) }
-        destMarker = null
-        clearPoiMarkers()
-        lastPolyStr = ""
+        try {
+            val options = LocationComponentActivationOptions.builder(this, style)
+                .useDefaultLocationEngine(true)
+                .build()
+            map.locationComponent.apply {
+                activateLocationComponent(options)
+                isLocationComponentEnabled = true
+                cameraMode = CameraMode.TRACKING_GPS
+                renderMode = RenderMode.GPS
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun recenterMapCamera() {
@@ -606,21 +474,25 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         val lat = MotoNavBridgeService.liveLat
         val lon = MotoNavBridgeService.liveLon
         if (lat == 0.0 && lon == 0.0) return
-
-        val pos = CameraPosition.Builder()
-            .target(LatLng(lat, lon))
-            .zoom(if (MotoNavBridgeService.isRouteActive) 17.2 else 16.2)
-            .tilt(if (is3DTilt) 55.0 else 0.0)
-            .bearing(if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0)
-            .build()
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 600)
+        try {
+            val latLngClass = Class.forName("com.mappls.sdk.maps.geometry.LatLng")
+            val latLng = latLngClass.getConstructor(Double::class.javaPrimitiveType, Double::class.javaPrimitiveType).newInstance(lat, lon)
+            val builderClass = Class.forName("com.mappls.sdk.maps.camera.CameraPosition\$Builder")
+            val builder = builderClass.getConstructor().newInstance()
+            builderClass.getMethod("target", latLngClass).invoke(builder, latLng)
+            builderClass.getMethod("zoom", Double::class.javaPrimitiveType).invoke(builder, if (MotoNavBridgeService.isRouteActive) 17.2 else 16.2)
+            builderClass.getMethod("tilt", Double::class.javaPrimitiveType).invoke(builder, if (is3DTilt) 55.0 else 0.0)
+            builderClass.getMethod("bearing", Double::class.javaPrimitiveType).invoke(builder, if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0)
+            val camPos = builderClass.getMethod("build").invoke(builder)
+            val factoryClass = Class.forName("com.mappls.sdk.maps.camera.CameraUpdateFactory")
+            val camUpdate = factoryClass.getMethod("newCameraPosition", camPos.javaClass).invoke(null, camPos)
+            map.javaClass.getMethod("animateCamera", camUpdate.javaClass, Int::class.javaPrimitiveType).invoke(map, camUpdate, 600)
+        } catch (_: Throwable) {}
     }
 
-    private fun syncNativeMapWithTelemetry() {
-        val map = mapplsMap ?: return
+    private fun syncCameraFromTelemetry() {
         val lat = MotoNavBridgeService.liveLat
         val lon = MotoNavBridgeService.liveLon
-
         if (MotoNavBridgeService.hasRealGps && lat != 0.0 && lon != 0.0) {
             if (!initialCentered) {
                 initialCentered = true
@@ -628,37 +500,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             } else if (autoFollow) {
                 recenterMapCamera()
             }
-        }
-
-        val polyJson = MotoNavBridgeService.activeRoutePolylineJson
-        if (polyJson.isNotEmpty() && polyJson != lastPolyStr) {
-            try {
-                val arr = JSONArray(polyJson)
-                if (arr.length() > 1) {
-                    val pts = ArrayList<LatLng>(arr.length())
-                    val boundsBuilder = LatLngBounds.Builder()
-                    for (i in 0 until arr.length()) {
-                        val pair = arr.getJSONArray(i)
-                        val ll = LatLng(pair.getDouble(0), pair.getDouble(1))
-                        pts.add(ll)
-                        boundsBuilder.include(ll)
-                    }
-                    activePolyline?.let { map.removePolyline(it) }
-                    activePolyline = map.addPolyline(
-                        PolylineOptions()
-                            .addAll(pts)
-                            .color(Color.parseColor("#00A8E8"))
-                            .width(8f)
-                    )
-                    updateDestPin(pts.last(), MotoNavBridgeService.routeSummaryTitle.ifBlank { "Destination" })
-                    lastPolyStr = polyJson
-                    autoFollow = false
-                    overlayWebView.evaluateJavascript("window.setFollowActive(false);", null)
-                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(boundsBuilder.build(), 120, 260, 120, 250), 800)
-                } else if (arr.length() == 0) {
-                    clearRouteVisuals()
-                }
-            } catch (_: Exception) {}
         }
     }
 
@@ -752,7 +593,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       pointer-events: auto;
     }
 
-    /* MAPPLS-STYLE CLEAN FLOATING SEARCH CAPSULE */
     .mappls-top-bar {
       position: absolute; top: 12px; left: 12px; right: 12px; z-index: 12;
       display: flex; flex-direction: column; gap: 8px;
@@ -787,7 +627,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       width: 34px; height: 34px; font-size: 16px; font-weight: 900;
     }
 
-    /* ONE-TAP MAPPLS QUICK CATEGORY PILLS (FUEL, ATM, HOME, GPX, SOS) */
     .quick-pills-row { display: flex; gap: 7px; overflow-x: auto; padding: 2px 1px; }
     .quick-pills-row::-webkit-scrollbar { display: none; }
     .m-pill {
@@ -801,7 +640,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     .m-pill.home { border-color: #4ADE80; color: #15803D; background: #F0FDF4; }
     .m-pill.sos { border-color: #F87171; color: #B91C1C; background: #FEF2F2; }
 
-    /* FROM - TO ROUTE CARD */
     .from-to-card {
       display: none; flex-direction: column; gap: 8px;
       background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 18px;
@@ -815,7 +653,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       color: #0F172A; font-size: 13.5px; font-weight: 600; padding: 8px 10px; outline: none;
     }
 
-    /* MAPPLS AUTOSUGGEST DROPDOWN */
     .suggestions-box {
       display: none; flex-direction: column; background: #FFFFFF;
       border: 1px solid #E2E8F0; border-radius: 16px; overflow: hidden;
@@ -832,7 +669,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       padding: 5px 9px; font-size: 11px; font-weight: 800; white-space: nowrap;
     }
 
-    /* TURN-BY-TURN GREEN HEADER */
     .mappls-nav-banner {
       display: none; position: absolute; top: 12px; left: 12px; right: 12px; z-index: 15;
       background: linear-gradient(135deg, #059669, #10B981); border-radius: 18px; padding: 13px 16px;
@@ -846,7 +682,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       border-radius: 12px; padding: 6px 10px; font-size: 11px; font-weight: 800;
     }
 
-    /* RIGHT-SIDE MAPPLS FLOATING ACTION BUTTONS */
     .mappls-fabs {
       position: absolute; right: 12px; top: 135px; z-index: 11;
       display: flex; flex-direction: column; gap: 9px;
@@ -859,7 +694,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
     .m-fab.active { background: #E0F2FE; color: #0284C7; border-color: #38BDF8; }
 
-    /* LEFT CLOCK + SPEEDOMETER BADGES */
     .map-clock-card {
       position: absolute; left: 12px; bottom: 162px; z-index: 11;
       background: rgba(15, 23, 42, 0.9);
@@ -882,7 +716,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     .spd-num { font-size: 20px; font-weight: 900; color: #0F172A; line-height: 1; }
     .spd-lbl { font-size: 9px; font-weight: 800; color: #64748B; }
 
-    /* MAPPLS BOTTOM ROUTE / STATUS SHEET */
     .mappls-bottom-sheet {
       position: absolute; bottom: 10px; left: 12px; right: 12px; z-index: 12;
       background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 20px;
@@ -904,7 +737,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       padding: 10px 12px; font-size: 12px; font-weight: 800; margin-right: 6px;
     }
 
-    /* NEARBY FUEL / ATM PICKER SHEET */
     .nearby-sheet {
       display: none; position: absolute; left: 12px; right: 12px; bottom: 10px; z-index: 22;
       background: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 22px; padding: 14px;
@@ -927,7 +759,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     .steps-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
     .step-item { background: #F1F5F9; padding: 11px 12px; border-radius: 12px; display: flex; justify-content: space-between; font-size: 13px; }
 
-    /* TAB 2 & TAB 3 DARK RIDER TELEMETRY & HUD SETUP */
     .pad-page { padding: 16px; background: #0F172A; color: #F8FAFC; }
     .page-title { font-size: 20px; font-weight: 900; color: #38BDF8; margin-bottom: 12px; }
     .hero-speed {
@@ -989,7 +820,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 </head>
 <body>
 
-  <!-- TAB 1: MAPPLS-STYLE EXPLORE, AUTOSUGGEST & ONE-TAP FUEL / ATM -->
   <div id="pageMap" class="tab-page active">
     <div class="mappls-top-bar" id="idleSearchWrap">
       <div class="mappls-search-box" id="quickSearchPill">
@@ -1066,7 +896,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
       </div>
     </div>
 
-    <!-- NEARBY FUEL / ATM RESULTS SHEET -->
     <div class="nearby-sheet" id="nearbySheet">
       <div class="nearby-head">
         <b style="font-size:15px; color:#0F172A;" id="nearbyTitle">Nearby Results</b>
@@ -1086,7 +915,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     </div>
   </div>
 
-  <!-- TAB 2: TELEMETRY & GPX -->
   <div id="pageStats" class="tab-page pad-page">
     <div class="page-title">Ride Telemetry & GPX Log</div>
     <div class="hero-speed">
@@ -1106,7 +934,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     <div id="rideHistoryList"><div style="color:#94A3B8; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
-  <!-- TAB 3: ESP32 ROUND HUD -->
   <div id="pageHud" class="tab-page pad-page">
     <div class="page-title">ESP32 Round HUD & Pairing</div>
 
