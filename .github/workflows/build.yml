@@ -19,14 +19,20 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Restore or Generate Permanent Keystore
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Restore or Cache Permanent Keystore
         id: keystore
         uses: actions/cache@v4
         with:
           path: motonav.keystore
           key: motonav-permanent-keystore-v1
 
-      - name: Create Fixed Keystore if First Run
+      - name: Generate Fixed Keystore on First Run
         if: steps.keystore.outputs.cache-hit != 'true'
         run: |
           keytool -genkeypair -v \
@@ -44,8 +50,11 @@ jobs:
           echo "=== COPY THIS SHA-1 TO MAPPLS CONSOLE ==="
           keytool -list -v -keystore motonav.keystore -alias motonav -storepass motonav123 | grep -E "SHA1:|SHA256:"
 
-      - name: Grant Gradle Wrapper Permission & Build APK
+      - name: Generate Gradle Wrapper if Missing & Build APK
         run: |
+          if [ ! -f ./gradlew ]; then
+            gradle wrapper --gradle-version 8.7 --distribution-type bin
+          fi
           chmod +x gradlew
           ./gradlew assembleDebug
 
