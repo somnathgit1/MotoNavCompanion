@@ -40,7 +40,6 @@ import com.mappls.sdk.maps.geometry.LatLngBounds
 import com.mappls.sdk.maps.location.LocationComponentActivationOptions
 import com.mappls.sdk.maps.location.modes.CameraMode
 import com.mappls.sdk.maps.location.modes.RenderMode
-import com.mappls.sdk.maps.plugins.traffic.TrafficPlugin
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -50,7 +49,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     private lateinit var mapView: MapView
     private var mapplsMap: MapplsMap? = null
-    private var trafficPlugin: TrafficPlugin? = null
     private var activePolyline: Polyline? = null
     private var startMarker: Marker? = null
     private var destMarker: Marker? = null
@@ -144,10 +142,9 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         fun toggleTraffic(): Boolean {
             trafficEnabled = !trafficEnabled
             runOnUiThread {
-                trafficPlugin?.setEnable(trafficEnabled)
                 Toast.makeText(
                     this@MainActivity,
-                    if (trafficEnabled) "Live Traffic ON" else "Live Traffic OFF",
+                    if (trafficEnabled) "Traffic mode ON" else "Traffic mode OFF",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -320,7 +317,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             setBackgroundColor(Color.parseColor("#0B0E14"))
         }
 
-        // Layer 1: Native Mappls Vector MapView
         mapView = MapView(this)
         root.addView(
             mapView,
@@ -330,7 +326,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             )
         )
 
-        // Layer 2: Transparent HUD UI Overlay
         overlayWebView = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             settings.javaScriptEnabled = true
@@ -446,8 +441,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
 
         map.getStyle { style ->
-            trafficPlugin = TrafficPlugin(mapView, map)
-            trafficPlugin?.setEnable(trafficEnabled)
             enableLocationPuck(style)
         }
     }
@@ -843,7 +836,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 </head>
 <body>
 
-  <!-- TAB 1: NATIVE MAPPLS VECTOR MAP + ONE-TAP FUEL / ATM / SEARCH -->
   <div id="pageMap" class="tab-page active">
     <div class="gmap-search-wrap" id="idleSearchWrap">
       <div class="gmap-pill" id="quickSearchPill">
@@ -888,7 +880,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     </div>
 
     <div class="gmap-fabs">
-      <button class="gmap-fab active" id="trafficBtn" onclick="toggleTraffic()" title="Live Traffic">🚦</button>
+      <button class="gmap-fab active" id="trafficBtn" onclick="toggleTraffic()" title="Traffic Mode">🚦</button>
       <button class="gmap-fab active" id="tiltBtn" onclick="toggle3DTilt()" title="3D Tilt">🧭</button>
       <button class="gmap-fab active" id="followBtn" onclick="recenterCamera()" title="Re-center">🎯</button>
       <button class="gmap-fab active" id="voiceBtn" onclick="toggleVoice()" title="Voice">🔊</button>
@@ -930,7 +922,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     </div>
   </div>
 
-  <!-- TAB 2: RIDE TELEMETRY & GPX -->
   <div id="pageStats" class="tab-page pad-page">
     <div class="page-title">Ride Telemetry & GPX Log</div>
     <div class="hero-speed">
@@ -950,7 +941,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     <div id="rideHistoryList"><div style="color:#9AA0A6; font-size:12px;">Completed rides appear here automatically.</div></div>
   </div>
 
-  <!-- TAB 3: ROUND HUD & BIKE SERVICE -->
   <div id="pageHud" class="tab-page pad-page">
     <div class="page-title">ESP32 Round HUD & Pairing</div>
 
