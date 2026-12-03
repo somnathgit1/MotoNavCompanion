@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     private var mapView: MapView? = null
     private var mapplsMap: MapplsMap? = null
+    private var mapErrorBanner: String = ""
 
     private var isDarkStyle = false
     private var is3DTilt = true
@@ -314,16 +315,16 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-
         try {
             Mappls.getInstance(applicationContext)
         } catch (t: Throwable) {
-            Toast.makeText(this, "Mappls Init: ${t.message}", Toast.LENGTH_LONG).show()
+            mapErrorBanner = "Mappls Init Error: ${t.message}"
         }
 
+        super.onCreate(savedInstanceState)
+
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#E2E8F0"))
         }
 
         try {
@@ -337,11 +338,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 )
             )
         } catch (t: Throwable) {
-            Toast.makeText(this, "MapView Error: ${t.message}", Toast.LENGTH_LONG).show()
+            mapErrorBanner = "MapView Error: ${t.message}"
         }
 
         overlayWebView = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
@@ -367,7 +369,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             mapView?.onCreate(savedInstanceState)
             mapView?.getMapAsync(this)
         } catch (t: Throwable) {
-            Toast.makeText(this, "MapAsync Error: ${t.message}", Toast.LENGTH_LONG).show()
+            mapErrorBanner = "MapAsync Error: ${t.message}"
         }
 
         overlayWebView.loadDataWithBaseURL("https://localhost/", buildMapplsStyleUiHtml(), "text/html", "UTF-8", null)
@@ -388,6 +390,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                     val secs = movSec % 60
 
                     val payload = JSONObject().apply {
+                        put("mapErr", mapErrorBanner)
                         put("ble", MotoNavBridgeService.statusText)
                         put("bleDevices", JSONArray(MotoNavBridgeService.discoveredDevices.values).toString())
                         put("connectedAddr", MotoNavBridgeService.connectedDeviceAddress)
@@ -481,12 +484,22 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 } catch (_: Throwable) {}
                 true
             }
+            moveCameraTo(
+                if (MotoNavBridgeService.liveLat != 0.0) MotoNavBridgeService.liveLat else 22.5726,
+                if (MotoNavBridgeService.liveLon != 0.0) MotoNavBridgeService.liveLon else 88.3639,
+                15.0,
+                45.0,
+                0.0
+            )
             map.getStyle { style -> enableLocationPuck(style) }
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            mapErrorBanner = "onMapReady Error: ${t.message}"
+        }
     }
 
     override fun onMapError(errorCode: Int, errorMessage: String?) {
-        Toast.makeText(this, "Mappls ($errorCode): $errorMessage", Toast.LENGTH_LONG).show()
+        mapErrorBanner = "Mappls Auth ($errorCode): $errorMessage"
+        Toast.makeText(this, mapErrorBanner, Toast.LENGTH_LONG).show()
     }
 
     @SuppressLint("MissingPermission")
@@ -506,25 +519,35 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         } catch (_: Throwable) {}
     }
 
-    private fun recenterMapCamera() {
+    private fun moveCameraTo(lat: Double, lon: Double, zoom: Double, tilt: Double, bearing: Double) {
         val map = mapplsMap ?: return
-        val lat = MotoNavBridgeService.liveLat
-        val lon = MotoNavBridgeService.liveLon
-        if (lat == 0.0 && lon == 0.0) return
         try {
             val latLngClass = Class.forName("com.mappls.sdk.maps.geometry.LatLng")
             val latLng = latLngClass.getConstructor(Double::class.javaPrimitiveType, Double::class.javaPrimitiveType).newInstance(lat, lon)
             val builderClass = Class.forName("com.mappls.sdk.maps.camera.CameraPosition\$Builder")
             val builder = builderClass.getConstructor().newInstance()
             builderClass.getMethod("target", latLngClass).invoke(builder, latLng)
-            builderClass.getMethod("zoom", Double::class.javaPrimitiveType).invoke(builder, if (MotoNavBridgeService.isRouteActive) 17.2 else 16.2)
-            builderClass.getMethod("tilt", Double::class.javaPrimitiveType).invoke(builder, if (is3DTilt) 55.0 else 0.0)
-            builderClass.getMethod("bearing", Double::class.javaPrimitiveType).invoke(builder, if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0)
+            builderClass.getMethod("zoom", Double::class.javaPrimitiveType).invoke(builder, zoom)
+            builderClass.getMethod("tilt", Double::class.javaPrimitiveType).invoke(builder, tilt)
+            builderClass.getMethod("bearing", Double::class.javaPrimitiveType).invoke(builder, bearing)
             val camPos = builderClass.getMethod("build").invoke(builder)
             val factoryClass = Class.forName("com.mappls.sdk.maps.camera.CameraUpdateFactory")
             val camUpdate = factoryClass.getMethod("newCameraPosition", camPos.javaClass).invoke(null, camPos)
             map.javaClass.getMethod("animateCamera", camUpdate.javaClass, Int::class.javaPrimitiveType).invoke(map, camUpdate, 600)
         } catch (_: Throwable) {}
+    }
+
+    private fun recenterMapCamera() {
+        val lat = MotoNavBridgeService.liveLat
+        val lon = MotoNavBridgeService.liveLon
+        if (lat == 0.0 && lon == 0.0) return
+        moveCameraTo(
+            lat,
+            lon,
+            if (MotoNavBridgeService.isRouteActive) 17.2 else 16.2,
+            if (is3DTilt) 55.0 else 0.0,
+            if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0
+        )
     }
 
     private fun syncCameraFromTelemetry() {
@@ -620,11 +643,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Roboto', system-ui, -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
-    body, html { width: 100%; height: 100%; overflow: hidden; background: transparent; color: #1E293B; }
+    body, html { width: 100%; height: 100%; overflow: hidden; background: transparent !important; color: #1E293B; }
 
     .tab-page { position: absolute; top: 0; left: 0; right: 0; bottom: 62px; display: none; overflow-y: auto; }
     .tab-page.active { display: block; }
-    #pageMap { overflow: hidden; background: transparent; pointer-events: none; }
+    #pageMap { overflow: hidden; background: transparent !important; pointer-events: none; }
 
     .mappls-top-bar, .mappls-nav-banner, .mappls-fabs, .mappls-bottom-sheet, .nearby-sheet, .steps-drawer {
       pointer-events: auto;
@@ -1369,7 +1392,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         document.getElementById('activeNavBtns').style.display = 'none';
 
         document.getElementById('bottomEtaMain').innerText = d.navStatus;
-        document.getElementById('bottomEtaSub').innerText = d.hasGps ? ('GPS Lock (' + d.acc + 'm) • ESP32: ' + d.ble) : ('Waiting for GPS • ESP32: ' + d.ble);
+        if (d.mapErr) {
+          document.getElementById('bottomEtaSub').innerText = d.mapErr;
+        } else {
+          document.getElementById('bottomEtaSub').innerText = d.hasGps ? ('GPS Lock (' + d.acc + 'm) • ESP32: ' + d.ble) : ('Waiting for GPS • ESP32: ' + d.ble);
+        }
       }
 
       if (d.steps && d.steps !== lastStepsStr) {
