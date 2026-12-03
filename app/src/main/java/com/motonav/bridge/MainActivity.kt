@@ -39,7 +39,7 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
-    private lateinit var mapView: MapView
+    private var mapView: MapView? = null
     private var mapplsMap: MapplsMap? = null
 
     private var isDarkStyle = false
@@ -109,13 +109,13 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
         @JavascriptInterface
         fun planRoute(fromText: String, toText: String) {
-            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            safeStartBridgeService()
             MotoNavBridgeService.instance?.planFromToRoute(fromText, toText)
         }
 
         @JavascriptInterface
         fun routeToPin(lat: Double, lon: Double, label: String) {
-            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            safeStartBridgeService()
             MotoNavBridgeService.instance?.routeToCoordinates(lat, lon, label, autoStart = false)
         }
 
@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         fun toggleMapTheme(): Boolean {
             isDarkStyle = !isDarkStyle
             runOnUiThread {
-                mapView.alpha = if (isDarkStyle) 0.85f else 1.0f
+                mapView?.alpha = if (isDarkStyle) 0.85f else 1.0f
             }
             return isDarkStyle
         }
@@ -181,7 +181,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         @JavascriptInterface
         fun setMapVisible(visible: Boolean) {
             runOnUiThread {
-                mapView.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                mapView?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
             }
         }
 
@@ -292,7 +292,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
         @JavascriptInterface
         fun scanBleDevices() {
-            ContextCompat.startForegroundService(this@MainActivity, Intent(this@MainActivity, MotoNavBridgeService::class.java))
+            safeStartBridgeService()
             MotoNavBridgeService.instance?.startBleScan(clearOld = true)
         }
 
@@ -316,20 +316,29 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        Mappls.getInstance(applicationContext)
-
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0E14"))
+        try {
+            Mappls.getInstance(applicationContext)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Mappls Init: ${t.message}", Toast.LENGTH_LONG).show()
         }
 
-        mapView = MapView(this)
-        root.addView(
-            mapView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0F172A"))
+        }
+
+        try {
+            val mv = MapView(this)
+            mapView = mv
+            root.addView(
+                mv,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
             )
-        )
+        } catch (t: Throwable) {
+            Toast.makeText(this, "MapView Error: ${t.message}", Toast.LENGTH_LONG).show()
+        }
 
         overlayWebView = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -353,13 +362,20 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         )
 
         setContentView(root)
-        mapView.onCreate(savedInstanceState)
-        mapView.getMapAsync(this)
+
+        try {
+            mapView?.onCreate(savedInstanceState)
+            mapView?.getMapAsync(this)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "MapAsync Error: ${t.message}", Toast.LENGTH_LONG).show()
+        }
 
         overlayWebView.loadDataWithBaseURL("https://localhost/", buildMapplsStyleUiHtml(), "text/html", "UTF-8", null)
 
+        if (hasLocationPermission()) {
+            safeStartBridgeService()
+        }
         requestAllPermissions()
-        ContextCompat.startForegroundService(this, Intent(this, MotoNavBridgeService::class.java))
         handleIncomingShareIntent(intent)
 
         handler.post(object : Runnable {
@@ -418,6 +434,30 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         })
     }
 
+    private fun hasLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+               ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun safeStartBridgeService() {
+        try {
+            val intent = Intent(this, MotoNavBridgeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (hasLocationPermission()) {
+            safeStartBridgeService()
+            mapplsMap?.getStyle { style -> enableLocationPuck(style) }
+        }
+    }
+
     override fun onMapReady(map: MapplsMap) {
         this.mapplsMap = map
         try {
@@ -452,7 +492,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     @SuppressLint("MissingPermission")
     private fun enableLocationPuck(style: Style) {
         val map = mapplsMap ?: return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return
+        if (!hasLocationPermission()) return
         try {
             val options = LocationComponentActivationOptions.builder(this, style)
                 .useDefaultLocationEngine(true)
@@ -539,36 +579,36 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     override fun onStart() {
         super.onStart()
-        mapView.onStart()
+        try { mapView?.onStart() } catch (_: Throwable) {}
     }
 
     override fun onResume() {
         super.onResume()
-        mapView.onResume()
+        try { mapView?.onResume() } catch (_: Throwable) {}
     }
 
     override fun onPause() {
-        mapView.onPause()
+        try { mapView?.onPause() } catch (_: Throwable) {}
         super.onPause()
     }
 
     override fun onStop() {
-        mapView.onStop()
+        try { mapView?.onStop() } catch (_: Throwable) {}
         super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        mapView.onSaveInstanceState(outState)
+        try { mapView?.onSaveInstanceState(outState) } catch (_: Throwable) {}
     }
 
     override fun onLowMemory() {
         super.onLowMemory()
-        mapView.onLowMemory()
+        try { mapView?.onLowMemory() } catch (_: Throwable) {}
     }
 
     override fun onDestroy() {
-        mapView.onDestroy()
+        try { mapView?.onDestroy() } catch (_: Throwable) {}
         super.onDestroy()
     }
 
