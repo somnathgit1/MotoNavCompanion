@@ -5,9 +5,18 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -20,6 +29,7 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -58,17 +68,27 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.tan
 
-class MainActivity : AppCompatActivity(), OnMapReadyCallback {
+class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListener {
 
     private lateinit var mapView: MapView
     private var mapplsMap: MapplsMap? = null
+    private var mapplsStyleLoaded = false
+    private lateinit var smartTileMap: SmartTileMapView
 
-    private var mapLayerIndex = 0 // 0=Map, 1=Satellite, 2=Terrain, 3=Night
+    private var mapLayerIndex = 0 // 0=Street, 1=Satellite, 2=Terrain, 3=Night
     private var is3DTilt = true
     private var autoFollow = true
     private var initialZoomDone = false
     private var lastPolyStr = ""
+    private var currentHeadingDeg = 0f
 
     private var activePolyline: Polyline? = null
     private var destMarker: Marker? = null
@@ -76,8 +96,13 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     private val poiMarkers = mutableListOf<Marker>()
 
     private var locationManager: LocationManager? = null
+    private var sensorManager: SensorManager? = null
+    private val rotMatrix = FloatArray(9)
+    private val orientationAngles = FloatArray(3)
+
     private val handler = Handler(Looper.getMainLooper())
     private var searchRunnable: Runnable? = null
+    private var suppressTextWatcher = false
 
     // Top Search & Suggestions
     private lateinit var topSearchCard: LinearLayout
@@ -127,8 +152,23 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     private lateinit var statsPageScroll: ScrollView
     private lateinit var hudPageScroll: ScrollView
     private lateinit var statSummaryText: TextView
+
+    // Smart HUD Tab Views
     private lateinit var bleStatusText: TextView
+    private lateinit var savedBleText: TextView
+    private lateinit var lastPacketText: TextView
     private lateinit var bleDevicesContainer: LinearLayout
+    private lateinit var skinButtons: MutableList<TextView>
+    private lateinit var limitButtons: MutableList<TextView>
+    private lateinit var themeButtons: MutableList<TextView>
+    private lateinit var clock12Btn: TextView
+    private lateinit var clock24Btn: TextView
+    private lateinit var chainIntInput: EditText
+    private lateinit var chainDoneInput: EditText
+    private lateinit var oilIntInput: EditText
+    private lateinit var oilDoneInput: EditText
+    private lateinit var filterIntInput: EditText
+    private lateinit var filterDoneInput: EditText
 
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
@@ -138,20 +178,24 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             MotoNavBridgeService.hasRealGps = true
             if (loc.hasAccuracy()) MotoNavBridgeService.liveAccuracyMeters = loc.accuracy.toInt()
             if (loc.hasAltitude()) MotoNavBridgeService.liveAltMeters = loc.altitude.toInt()
-            if (loc.hasBearing() && loc.speed > 1.0f) MotoNavBridgeService.liveBearing = loc.bearing
+            if (loc.hasBearing() && loc.speed > 1.2f) {
+                MotoNavBridgeService.liveBearing = loc.bearing
+                currentHeadingDeg = loc.bearing
+            }
 
+            smartTileMap.setUserLocation(loc.latitude, loc.longitude, currentHeadingDeg)
             updateUserMarker(loc.latitude, loc.longitude)
 
             if (!initialZoomDone) {
                 initialZoomDone = true
-                zoomToLocation(loc.latitude, loc.longitude, 17.5, if (is3DTilt) 50.0 else 0.0, 0.0)
+                zoomToLocation(loc.latitude, loc.longitude, 17.5, if (is3DTilt) 50.0 else 0.0, currentHeadingDeg.toDouble())
             } else if (autoFollow) {
                 zoomToLocation(
                     loc.latitude,
                     loc.longitude,
                     if (MotoNavBridgeService.isRouteActive) 18.0 else 17.5,
                     if (is3DTilt) 55.0 else 0.0,
-                    if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0
+                    if (is3DTilt) currentHeadingDeg.toDouble() else 0.0
                 )
             }
         }
@@ -176,13 +220,37 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#0B1120"))
         }
 
         mapPageContainer = FrameLayout(this)
 
-        mapView = MapView(this)
+        // 1. Live Raster/Satellite/Terrain Tile Map (always renders immediately even if Mappls key is pending)
+        smartTileMap = SmartTileMapView(this).apply {
+            onMapTapped = { lat, lon ->
+                hideSuggestions()
+                previewDirectionsTo(lat, lon, "Pinned Location")
+            }
+            onUserPanned = {
+                autoFollow = false
+                recenterFab.background = roundedBg(Color.WHITE, 14, Color.parseColor("#CBD5E1"), 1)
+            }
+        }
+        mapPageContainer.addView(
+            smartTileMap,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // 2. Native Mappls MapView (shown automatically once Mappls style finishes loading)
+        mapView = MapView(this).apply {
+            visibility = View.GONE
+        }
         mapPageContainer.addView(
             mapView,
             FrameLayout.LayoutParams(
@@ -210,7 +278,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             ).apply { bottomMargin = dp(60) }
         )
 
-        hudPageScroll = buildHudTab()
+        hudPageScroll = buildSmartHudTab()
         hudPageScroll.visibility = View.GONE
         root.addView(
             hudPageScroll,
@@ -235,6 +303,22 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         startTelemetryLoop()
     }
 
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event == null) return
+        if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
+            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+            SensorManager.getOrientation(rotMatrix, orientationAngles)
+            val azimuthDeg = ((Math.toDegrees(orientationAngles[0].toDouble()) + 360.0) % 360.0).toFloat()
+            if (MotoNavBridgeService.liveSpeedKmh < 4) {
+                currentHeadingDeg = azimuthDeg
+                MotoNavBridgeService.liveBearing = azimuthDeg
+                smartTileMap.setHeading(azimuthDeg)
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
     @SuppressLint("MissingPermission")
     private fun startLiveLocationUpdates() {
         if (!hasLocationPermission()) return
@@ -255,6 +339,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 MotoNavBridgeService.liveLon = bestLast.longitude
                 MotoNavBridgeService.hasRealGps = true
                 if (bestLast.hasAccuracy()) MotoNavBridgeService.liveAccuracyMeters = bestLast.accuracy.toInt()
+                smartTileMap.setUserLocation(bestLast.latitude, bestLast.longitude, currentHeadingDeg)
+                if (!initialZoomDone) {
+                    initialZoomDone = true
+                    smartTileMap.setCenter(bestLast.latitude, bestLast.longitude, 17.5)
+                }
             }
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1200L, 1f, gpsListener, Looper.getMainLooper())
@@ -271,6 +360,14 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
         startLiveLocationUpdates()
         return Pair(MotoNavBridgeService.liveLat, MotoNavBridgeService.liveLon)
+    }
+
+    private fun hideSuggestions() {
+        searchRunnable?.let { handler.removeCallbacks(it) }
+        suggestionsContainer.removeAllViews()
+        suggestionsScroll.visibility = View.GONE
+        searchInput.clearFocus()
+        hideKeyboard()
     }
 
     private fun buildMapOverlayControls(parent: FrameLayout) {
@@ -298,7 +395,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         searchPill.addView(badgeM, LinearLayout.LayoutParams(dp(28), dp(28)))
 
         searchInput = EditText(this).apply {
-            hint = "Search places, PIN, petrol pump, ATM..."
+            hint = "Search places, PIN, street, landmark..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#0F172A"))
             textSize = 14.5f
@@ -317,9 +414,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             visibility = View.GONE
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener {
+                suppressTextWatcher = true
                 searchInput.setText("")
-                suggestionsScroll.visibility = View.GONE
+                suppressTextWatcher = false
                 clearBtn.visibility = View.GONE
+                hideSuggestions()
             }
         }
         searchPill.addView(clearBtn)
@@ -344,30 +443,39 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
         chipRow.addView(makeChip("📍 Where I Am", "#EFF6FF", "#1D4ED8", "#93C5FD") {
+            hideSuggestions()
             showWhereIAm()
         })
         chipRow.addView(makeChip("⛽ Petrol Pump", "#FFF7ED", "#C2410C", "#FB923C") {
-            searchNearbyLocalPoi(osmAmenity = "fuel", title = "Nearest Petrol Pumps")
+            hideSuggestions()
+            searchNearbyLocalPoi(category = "fuel", title = "Nearest Petrol Pumps")
         })
         chipRow.addView(makeChip("🏧 ATM", "#F0F9FF", "#0369A1", "#38BDF8") {
-            searchNearbyLocalPoi(osmAmenity = "atm", title = "Nearest ATMs")
+            hideSuggestions()
+            searchNearbyLocalPoi(category = "atm", title = "Nearest ATMs")
         })
         chipRow.addView(makeChip("🔧 Mechanic", "#F5F3FF", "#6D28D9", "#C4B5FD") {
-            searchNearbyLocalPoi(osmAmenity = "car_repair", title = "Nearest Mechanics")
+            hideSuggestions()
+            searchNearbyLocalPoi(category = "car_repair", title = "Nearest Mechanics")
         })
         chipRow.addView(makeChip("🏥 Hospital", "#FEF2F2", "#B91C1C", "#FCA5A5") {
-            searchNearbyLocalPoi(osmAmenity = "hospital", title = "Nearest Hospitals")
+            hideSuggestions()
+            searchNearbyLocalPoi(category = "hospital", title = "Nearest Hospitals")
         })
         chipRow.addView(makeChip("🏠 Home", "#F0FDF4", "#15803D", "#4ADE80") {
+            hideSuggestions()
             goHomeLocation()
         })
         chipRow.addView(makeChip("📌 Set Home", "#FFFFFF", "#1E293B", "#CBD5E1") {
+            hideSuggestions()
             setHomeLocation()
         })
         chipRow.addView(makeChip("📂 GPX", "#FFFFFF", "#1E293B", "#CBD5E1") {
+            hideSuggestions()
             gpxPickerLauncher.launch("*/*")
         })
         chipRow.addView(makeChip("🆘 SOS", "#FEF2F2", "#B91C1C", "#F87171") {
+            hideSuggestions()
             shareSosWhatsApp()
         })
 
@@ -396,6 +504,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         searchInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (suppressTextWatcher) return
                 val q = s?.toString()?.trim() ?: ""
                 clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                 searchRunnable?.let { handler.removeCallbacks(it) }
@@ -405,7 +514,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
                 val r = Runnable { fetchEnhancedSuggestions(q) }
                 searchRunnable = r
-                handler.postDelayed(r, 220)
+                handler.postDelayed(r, 200)
             }
             override fun afterTextChanged(s: Editable?) {}
         })
@@ -430,7 +539,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             typeface = Typeface.DEFAULT_BOLD
         }
         bannerRoadText = TextView(this).apply {
-            text = "Follow Mappls Route"
+            text = "Follow Route"
             setTextColor(Color.parseColor("#ECFDF5"))
             textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -496,7 +605,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             typeface = Typeface.DEFAULT_BOLD
         }
         dateWeatherText = TextView(this).apply {
-            text = "MAPPLS LIVE"
+            text = "GPS LIVE"
             setTextColor(Color.parseColor("#BAE6FD"))
             textSize = 9.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -546,7 +655,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             setOnClickListener { showWhereIAm() }
         }
         idleTitleText = TextView(this).apply {
-            text = "Mappls Ready"
+            text = "MotoNav Ready"
             setTextColor(Color.parseColor("#059669"))
             textSize = 16.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -834,41 +943,40 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun cycleMapViewLayer() {
-        val map = mapplsMap
-        if (map == null) {
-            Toast.makeText(this, "Map still initializing...", Toast.LENGTH_SHORT).show()
-            return
-        }
         mapLayerIndex = (mapLayerIndex + 1) % 4
         val styleNames = listOf("standard-day", "hybrid", "grey-day", "standard-night")
         val shortLabels = listOf("Map", "Sat", "Terrain", "Night")
-        val fullNames = listOf("Mappls Vector Day", "Satellite Hybrid View", "Terrain / Grey View", "Mappls Night Mode")
+        val fullNames = listOf("Street Vector View", "Satellite Imagery View", "Terrain Topo View", "Night Dark View")
 
         layerBadgeText.text = shortLabels[mapLayerIndex]
-        try {
-            map.setMapplsStyle(styleNames[mapLayerIndex])
-            Toast.makeText(this, fullNames[mapLayerIndex], Toast.LENGTH_SHORT).show()
-        } catch (t: Throwable) {
-            Toast.makeText(this, "Style switch: ${t.message}", Toast.LENGTH_SHORT).show()
+        smartTileMap.setLayerMode(mapLayerIndex)
+        if (mapplsStyleLoaded) {
+            try {
+                mapplsMap?.setMapplsStyle(styleNames[mapLayerIndex])
+            } catch (_: Throwable) {}
         }
+        Toast.makeText(this, fullNames[mapLayerIndex], Toast.LENGTH_SHORT).show()
     }
 
     private fun toggle2D3DMode() {
         is3DTilt = !is3DTilt
         tiltBadgeText.text = if (is3DTilt) "3D" else "2D"
-        val map = mapplsMap ?: return
-        val curPos = map.cameraPosition
-        val target = curPos?.target ?: LatLng(MotoNavBridgeService.liveLat, MotoNavBridgeService.liveLon)
-        val zoom = curPos?.zoom ?: 17.5
-        val bearing = if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0
-        val tilt = if (is3DTilt) 55.0 else 0.0
-        val newPos = CameraPosition.Builder()
-            .target(target)
-            .zoom(zoom)
-            .tilt(tilt)
-            .bearing(bearing)
-            .build()
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(newPos), 450)
+        smartTileMap.set3DMode(is3DTilt)
+        val map = mapplsMap
+        if (map != null && mapplsStyleLoaded) {
+            val curPos = map.cameraPosition
+            val target = curPos?.target ?: LatLng(MotoNavBridgeService.liveLat, MotoNavBridgeService.liveLon)
+            val zoom = curPos?.zoom ?: 17.5
+            val bearing = if (is3DTilt) currentHeadingDeg.toDouble() else 0.0
+            val tilt = if (is3DTilt) 55.0 else 0.0
+            val newPos = CameraPosition.Builder()
+                .target(target)
+                .zoom(zoom)
+                .tilt(tilt)
+                .bearing(bearing)
+                .build()
+            map.animateCamera(CameraUpdateFactory.newCameraPosition(newPos), 450)
+        }
         Toast.makeText(this, if (is3DTilt) "3D Perspective View" else "2D Flat Top View", Toast.LENGTH_SHORT).show()
     }
 
@@ -881,6 +989,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             Toast.makeText(this, "Waiting for GPS lock...", Toast.LENGTH_SHORT).show()
             return
         }
+        smartTileMap.setUserLocation(lat, lon, currentHeadingDeg)
         updateUserMarker(lat, lon)
         val targetZoom = if (MotoNavBridgeService.isRouteActive) 18.0 else 17.5
         zoomToLocation(
@@ -888,23 +997,26 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             lon,
             targetZoom,
             if (is3DTilt) 55.0 else 0.0,
-            if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0
+            if (is3DTilt) currentHeadingDeg.toDouble() else 0.0
         )
     }
 
     private fun zoomToLocation(lat: Double, lon: Double, zoom: Double, tilt: Double, bearing: Double) {
+        smartTileMap.setCenter(lat, lon, zoom)
         val map = mapplsMap ?: return
+        if (!mapplsStyleLoaded) return
         val pos = CameraPosition.Builder()
             .target(LatLng(lat, lon))
             .zoom(zoom)
             .tilt(tilt)
             .bearing(bearing)
             .build()
-        map.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 600)
+        map.animateCamera(CameraUpdateFactory.newCameraPosition(pos), 550)
     }
 
     private fun updateUserMarker(lat: Double, lon: Double) {
         val map = mapplsMap ?: return
+        if (!mapplsStyleLoaded) return
         userPinMarker?.let { map.removeMarker(it) }
         userPinMarker = map.addMarker(
             MarkerOptions()
@@ -916,7 +1028,8 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     private fun showWhereIAm() {
         recenterOnMyLocation()
         val (lat, lon) = getCurrentBestCoords()
-        idleTitleText.text = String.format(Locale.US, "📍 %.5f, %.5f", lat, lon)
+        val dirName = compassCardinal(currentHeadingDeg)
+        idleTitleText.text = String.format(Locale.US, "📍 %.5f, %.5f • Facing %s (%d°)", lat, lon, dirName, currentHeadingDeg.toInt())
         idleSubText.text = "Resolving street address..."
 
         Thread {
@@ -936,17 +1049,22 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             } catch (_: Throwable) {}
 
             runOnUiThread {
-                idleTitleText.text = "📍 You Are Here"
+                idleTitleText.text = "📍 You Are Here • Facing $dirName (${currentHeadingDeg.toInt()}°)"
                 idleSubText.text = addressLine
             }
         }.start()
     }
 
+    private fun compassCardinal(deg: Float): String {
+        val dirs = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+        val idx = (((deg + 22.5f) % 360f) / 45f).toInt()
+        return dirs[idx.coerceIn(0, 7)]
+    }
+
     private fun triggerTextSearch() {
-        hideKeyboard()
+        hideSuggestions()
         val q = searchInput.text.toString().trim()
         if (q.isEmpty()) return
-        suggestionsScroll.visibility = View.GONE
         safeStartBridgeService()
         dirFromText.text = "● From: My Current Location"
         dirToText.text = "📍 To: $q"
@@ -954,51 +1072,102 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         MotoNavBridgeService.instance?.planFromToRoute("My Location", q)
     }
 
+    // IMPROVED SEARCH SUGGESTIONS: PHOTON (FAST AUTOCOMPLETE) + NOMINATIM INDIA
     private fun fetchEnhancedSuggestions(q: String) {
         val (curLat, curLon) = getCurrentBestCoords()
         Thread {
-            val combined = JSONArray()
+            val combined = mutableListOf<JSONObject>()
             val seen = HashSet<String>()
+
+            // 1. Photon Komoot Geocoder (fast, typo-tolerant, location-biased)
             try {
                 val enc = URLEncoder.encode(q, "UTF-8")
-                val box = "${curLon - 0.5},${curLat - 0.5},${curLon + 0.5},${curLat + 0.5}"
-                val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=12&q=$enc&viewbox=$box")
+                val url = URL("https://photon.komoot.io/api/?q=$enc&lat=$curLat&lon=$curLon&limit=10")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
-                    connectTimeout = 5000
-                    readTimeout = 5000
+                    connectTimeout = 4500
+                    readTimeout = 4500
                 }
                 if (conn.responseCode == 200) {
-                    val arr = JSONArray(conn.inputStream.bufferedReader().readText())
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val pLat = o.optDouble("lat", Double.NaN)
-                        val pLon = o.optDouble("lon", Double.NaN)
+                    val features = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("features") ?: JSONArray()
+                    for (i in 0 until features.length()) {
+                        val f = features.getJSONObject(i)
+                        val coords = f.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
+                        val pLon = coords.optDouble(0, Double.NaN)
+                        val pLat = coords.optDouble(1, Double.NaN)
                         if (pLat.isNaN() || pLon.isNaN()) continue
+                        val props = f.optJSONObject("properties") ?: JSONObject()
+                        val country = props.optString("countrycode", "IN")
+                        if (country.isNotBlank() && !country.equals("IN", true)) continue
+
                         val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
                         if (!seen.add(key)) continue
-                        val disp = o.optString("display_name", q)
-                        val shortName = disp.substringBefore(",").trim().ifBlank { q }
+
+                        val name = props.optString("name", "").ifBlank { props.optString("street", q) }
+                        val parts = listOfNotNull(
+                            props.optString("street", "").takeIf { it.isNotBlank() && it != name },
+                            props.optString("city", props.optString("district", "")).takeIf { it.isNotBlank() },
+                            props.optString("state", "").takeIf { it.isNotBlank() }
+                        )
+                        val sub = parts.joinToString(", ")
                         val distKm = haversineKm(curLat, curLon, pLat, pLon)
-                        combined.put(JSONObject().apply {
-                            put("name", shortName)
-                            put("sub", disp)
+                        combined.add(JSONObject().apply {
+                            put("name", name)
+                            put("sub", sub)
                             put("lat", pLat)
                             put("lon", pLon)
+                            put("distKm", distKm)
                             put("dist", formatDistKm(distKm))
                         })
                     }
                 }
             } catch (_: Throwable) {}
 
+            // 2. Nominatim India Complement
+            if (combined.size < 6) {
+                try {
+                    val enc = URLEncoder.encode(q, "UTF-8")
+                    val box = "${curLon - 0.6},${curLat - 0.6},${curLon + 0.6},${curLat + 0.6}"
+                    val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=8&q=$enc&viewbox=$box")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                        connectTimeout = 4500
+                        readTimeout = 4500
+                    }
+                    if (conn.responseCode == 200) {
+                        val arr = JSONArray(conn.inputStream.bufferedReader().readText())
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val pLat = o.optDouble("lat", Double.NaN)
+                            val pLon = o.optDouble("lon", Double.NaN)
+                            if (pLat.isNaN() || pLon.isNaN()) continue
+                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
+                            if (!seen.add(key)) continue
+                            val disp = o.optString("display_name", q)
+                            val shortName = disp.substringBefore(",").trim().ifBlank { q }
+                            val distKm = haversineKm(curLat, curLon, pLat, pLon)
+                            combined.add(JSONObject().apply {
+                                put("name", shortName)
+                                put("sub", disp)
+                                put("lat", pLat)
+                                put("lon", pLon)
+                                put("distKm", distKm)
+                                put("dist", formatDistKm(distKm))
+                            })
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            combined.sortBy { it.optDouble("distKm", 9999.0) }
+
             runOnUiThread {
                 suggestionsContainer.removeAllViews()
-                if (combined.length() == 0) {
+                if (combined.isEmpty() || searchInput.text.toString().trim().length < 2) {
                     suggestionsScroll.visibility = View.GONE
                     return@runOnUiThread
                 }
-                for (i in 0 until minOf(combined.length(), 12)) {
-                    val item = combined.getJSONObject(i)
+                for (item in combined.take(12)) {
                     val name = item.optString("name", q)
                     val sub = item.optString("sub", "")
                     val dist = item.optString("dist", "")
@@ -1010,9 +1179,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(14), dp(10), dp(14), dp(10))
                         setOnClickListener {
-                            hideKeyboard()
-                            suggestionsScroll.visibility = View.GONE
+                            suppressTextWatcher = true
                             searchInput.setText(name)
+                            suppressTextWatcher = false
+                            clearBtn.visibility = View.VISIBLE
+                            hideSuggestions()
                             previewDirectionsTo(lat, lon, name)
                         }
                     }
@@ -1048,66 +1219,111 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }.start()
     }
 
-    // STRICTLY LOCAL (< 25 KM) OVERPASS + BOUNDED NOMINATIM SEARCH FOR ATM / FUEL / MECHANIC / HOSPITAL
-    private fun searchNearbyLocalPoi(osmAmenity: String, title: String) {
-        hideKeyboard()
-        suggestionsScroll.visibility = View.GONE
+    // MULTI-SOURCE LOCAL (< 20 KM) POI SEARCH FOR ATM, PETROL PUMP, MECHANIC, HOSPITAL
+    private fun searchNearbyLocalPoi(category: String, title: String) {
         startLiveLocationUpdates()
         val (lat, lon) = getCurrentBestCoords()
 
-        Toast.makeText(this, "Finding $title near your GPS...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Searching $title near you...", Toast.LENGTH_SHORT).show()
 
         Thread {
             val found = mutableListOf<JSONObject>()
             val seen = HashSet<String>()
 
-            // 1. Overpass API exact radius around user's GPS (8 km)
-            try {
-                val query = "[out:json][timeout:10];(node[\"amenity\"=\"$osmAmenity\"](around:8000,$lat,$lon);way[\"amenity\"=\"$osmAmenity\"](around:8000,$lat,$lon););out center 15;"
-                val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
-                    connectTimeout = 6000
-                    readTimeout = 6000
-                }
-                if (conn.responseCode == 200) {
-                    val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
-                    for (i in 0 until elements.length()) {
-                        val el = elements.getJSONObject(i)
-                        val tags = el.optJSONObject("tags") ?: JSONObject()
-                        val center = el.optJSONObject("center")
-                        val pLat = center?.optDouble("lat") ?: el.optDouble("lat", Double.NaN)
-                        val pLon = center?.optDouble("lon") ?: el.optDouble("lon", Double.NaN)
-                        if (pLat.isNaN() || pLon.isNaN()) continue
-                        val dKm = haversineKm(lat, lon, pLat, pLon)
-                        if (dKm > 25.0) continue
-                        val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
-                        if (!seen.add(key)) continue
-
-                        val rawName = tags.optString("name", "")
-                        val brand = tags.optString("brand", tags.optString("operator", ""))
-                        val name = when {
-                            rawName.isNotBlank() -> rawName
-                            brand.isNotBlank() -> "$brand ${title.removePrefix("Nearest ").removeSuffix("s")}"
-                            else -> title.removePrefix("Nearest ").removeSuffix("s")
-                        }
-                        val sub = tags.optString("addr:street", tags.optString("addr:suburb", ""))
-                            .ifBlank { String.format(Locale.US, "%.4f, %.4f", pLat, pLon) }
-
-                        found.add(JSONObject().apply {
-                            put("name", name)
-                            put("sub", sub)
-                            put("lat", pLat)
-                            put("lon", pLon)
-                            put("distKm", dKm)
-                        })
+            // Source 1: Photon Location-Biased POI Search
+            val photonQueries = when (category) {
+                "fuel" -> listOf("petrol pump", "fuel station", "IndianOil", "HP Petrol")
+                "atm" -> listOf("atm", "SBI ATM", "HDFC ATM", "ICICI ATM")
+                "car_repair" -> listOf("mechanic", "bike service", "garage")
+                else -> listOf("hospital", "clinic")
+            }
+            for (pq in photonQueries) {
+                try {
+                    val enc = URLEncoder.encode(pq, "UTF-8")
+                    val url = URL("https://photon.komoot.io/api/?q=$enc&lat=$lat&lon=$lon&limit=10")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                        connectTimeout = 4500
+                        readTimeout = 4500
                     }
-                }
-            } catch (_: Throwable) {}
+                    if (conn.responseCode == 200) {
+                        val features = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("features") ?: JSONArray()
+                        for (i in 0 until features.length()) {
+                            val f = features.getJSONObject(i)
+                            val coords = f.optJSONObject("geometry")?.optJSONArray("coordinates") ?: continue
+                            val pLon = coords.optDouble(0, Double.NaN)
+                            val pLat = coords.optDouble(1, Double.NaN)
+                            if (pLat.isNaN() || pLon.isNaN()) continue
+                            val dKm = haversineKm(lat, lon, pLat, pLon)
+                            if (dKm > 20.0) continue
+                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
+                            if (!seen.add(key)) continue
+                            val props = f.optJSONObject("properties") ?: JSONObject()
+                            val name = props.optString("name", "").ifBlank { title.removePrefix("Nearest ").removeSuffix("s") }
+                            val sub = listOfNotNull(
+                                props.optString("street", "").takeIf { it.isNotBlank() },
+                                props.optString("city", props.optString("district", "")).takeIf { it.isNotBlank() }
+                            ).joinToString(", ").ifBlank { String.format(Locale.US, "%.4f, %.4f", pLat, pLon) }
+                            found.add(JSONObject().apply {
+                                put("name", name)
+                                put("sub", sub)
+                                put("lat", pLat)
+                                put("lon", pLon)
+                                put("distKm", dKm)
+                            })
+                        }
+                    }
+                } catch (_: Throwable) {}
+                if (found.size >= 6) break
+            }
 
-            // 2. Bounded Nominatim Fallback (bounded=1 inside ±0.10 deg ≈ 11 km box)
+            // Source 2: Overpass Mirror (overpass.kumi.systems) 10 km Radius
+            if (found.size < 4) {
+                try {
+                    val query = "[out:json][timeout:10];(node[\"amenity\"=\"$category\"](around:10000,$lat,$lon);way[\"amenity\"=\"$category\"](around:10000,$lat,$lon););out center 15;"
+                    val url = URL("https://overpass.kumi.systems/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                        connectTimeout = 5500
+                        readTimeout = 5500
+                    }
+                    if (conn.responseCode == 200) {
+                        val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
+                        for (i in 0 until elements.length()) {
+                            val el = elements.getJSONObject(i)
+                            val tags = el.optJSONObject("tags") ?: JSONObject()
+                            val center = el.optJSONObject("center")
+                            val pLat = center?.optDouble("lat") ?: el.optDouble("lat", Double.NaN)
+                            val pLon = center?.optDouble("lon") ?: el.optDouble("lon", Double.NaN)
+                            if (pLat.isNaN() || pLon.isNaN()) continue
+                            val dKm = haversineKm(lat, lon, pLat, pLon)
+                            if (dKm > 20.0) continue
+                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
+                            if (!seen.add(key)) continue
+                            val rawName = tags.optString("name", "")
+                            val brand = tags.optString("brand", tags.optString("operator", ""))
+                            val name = when {
+                                rawName.isNotBlank() -> rawName
+                                brand.isNotBlank() -> "$brand ${title.removePrefix("Nearest ").removeSuffix("s")}"
+                                else -> title.removePrefix("Nearest ").removeSuffix("s")
+                            }
+                            val sub = tags.optString("addr:street", tags.optString("addr:suburb", ""))
+                                .ifBlank { String.format(Locale.US, "%.4f, %.4f", pLat, pLon) }
+                            found.add(JSONObject().apply {
+                                put("name", name)
+                                put("sub", sub)
+                                put("lat", pLat)
+                                put("lon", pLon)
+                                put("distKm", dKm)
+                            })
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            // Source 3: Bounded Nominatim Box (±0.15 deg)
             if (found.size < 3) {
-                val qStr = when (osmAmenity) {
+                val qStr = when (category) {
                     "fuel" -> "petrol pump"
                     "atm" -> "atm"
                     "car_repair" -> "mechanic"
@@ -1115,7 +1331,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
                 try {
                     val enc = URLEncoder.encode(qStr, "UTF-8")
-                    val box = "${lon - 0.10},${lat - 0.10},${lon + 0.10},${lat + 0.10}"
+                    val box = "${lon - 0.15},${lat - 0.15},${lon + 0.15},${lat + 0.15}"
                     val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=10&q=$enc&viewbox=$box&bounded=1")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
@@ -1130,7 +1346,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                             val pLon = o.optDouble("lon", Double.NaN)
                             if (pLat.isNaN() || pLon.isNaN()) continue
                             val dKm = haversineKm(lat, lon, pLat, pLon)
-                            if (dKm > 25.0) continue
+                            if (dKm > 20.0) continue
                             val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
                             if (!seen.add(key)) continue
                             val disp = o.optString("display_name", title)
@@ -1153,10 +1369,11 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 nearbyItemsList.removeAllViews()
                 clearPoiMarkers()
                 if (found.isEmpty()) {
-                    Toast.makeText(this, "No $title found near your GPS.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "No $title found within 20 km. Check internet connection.", Toast.LENGTH_LONG).show()
                     return@runOnUiThread
                 }
 
+                val pinList = mutableListOf<Pair<Double, Double>>()
                 val bounds = LatLngBounds.Builder().include(LatLng(lat, lon))
                 nearbyHeaderTitle.text = "$title (${found.size} near you)"
                 for (item in found.take(8)) {
@@ -1167,13 +1384,16 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                     val dKm = item.optDouble("distKm", 0.0)
                     val distLabel = formatDistKm(dKm)
 
+                    pinList.add(Pair(pLat, pLon))
                     val ll = LatLng(pLat, pLon)
                     bounds.include(ll)
-                    mapplsMap?.addMarker(
-                        MarkerOptions()
-                            .position(ll)
-                            .title("$name ($distLabel)")
-                    )?.let { poiMarkers.add(it) }
+                    if (mapplsStyleLoaded) {
+                        mapplsMap?.addMarker(
+                            MarkerOptions()
+                                .position(ll)
+                                .title("$name ($distLabel)")
+                        )?.let { poiMarkers.add(it) }
+                    }
 
                     val card = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -1219,17 +1439,22 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                         }
                     )
                 }
+                smartTileMap.setPoiPins(pinList)
                 nearbySheetCard.visibility = View.VISIBLE
                 autoFollow = false
                 recenterFab.background = roundedBg(Color.WHITE, 14, Color.parseColor("#CBD5E1"), 1)
-                try {
-                    mapplsMap?.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 120, 260, 120, 320), 700)
-                } catch (_: Throwable) {}
+                smartTileMap.setCenter(lat, lon, 14.5)
+                if (mapplsStyleLoaded) {
+                    try {
+                        mapplsMap?.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 120, 260, 120, 320), 700)
+                    } catch (_: Throwable) {}
+                }
             }
         }.start()
     }
 
     private fun clearPoiMarkers() {
+        smartTileMap.setPoiPins(emptyList())
         val map = mapplsMap ?: return
         for (m in poiMarkers) {
             map.removeMarker(m)
@@ -1249,6 +1474,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
     private fun previewDirectionsTo(lat: Double, lon: Double, label: String) {
         safeStartBridgeService()
+        smartTileMap.setDestinationPin(lat, lon)
         dirFromText.text = "● From: My Current Location"
         dirToText.text = "📍 To: $label"
         dirEtaDistText.text = "Calculating route..."
@@ -1291,7 +1517,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun buildStatsTab(): ScrollView {
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")) }
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1120")) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(24))
@@ -1321,57 +1547,334 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         return scroll
     }
 
-    private fun buildHudTab(): ScrollView {
-        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0F172A")) }
+    // SMART SYSTEM UI FOR ROUND HUD SETTINGS & ALL FEATURES
+    private fun buildSmartHudTab(): ScrollView {
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#0B1120")) }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(14), dp(14), dp(14), dp(28))
         }
-        val title = TextView(this).apply {
-            text = "ESP32 Round HUD Pairing"
+
+        // Top Smart Cockpit Header Card
+        val headerCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#111827"), 18, Color.parseColor("#1E293B"), 1)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val hdrTitle = TextView(this).apply {
+            text = "ROUND HUD SMART CONTROL"
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 20f
+            textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
         }
+        val hdrSub = TextView(this).apply {
+            text = "ESP32 Telemetry • Cluster Skins • Bike Maintenance"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+        }
+        headerCard.addView(hdrTitle)
+        headerCard.addView(hdrSub)
+        col.addView(headerCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        // Section 1: Bluetooth BLE Auto-Connect Card
+        val bleCard = makeSmartCard("1. BLUETOOTH HUD CONNECTION")
         bleStatusText = TextView(this).apply {
-            text = "Tap Scan to find ESP32 HUD"
+            text = "Status: Idle"
             setTextColor(Color.parseColor("#4ADE80"))
             textSize = 14f
-            setPadding(0, dp(10), 0, dp(10))
+            typeface = Typeface.DEFAULT_BOLD
         }
+        savedBleText = TextView(this).apply {
+            text = "Saved HUD: None"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        bleCard.addView(bleStatusText)
+        bleCard.addView(savedBleText)
+
+        val bleBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val scanBtn = Button(this).apply {
-            text = "🔍 Scan Bluetooth Devices"
+            text = "🔍 Scan ESP32"
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#00A8E8"), 12, null, 0)
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#0284C7"), 12, null, 0)
             setOnClickListener {
                 safeStartBridgeService()
                 MotoNavBridgeService.instance?.startBleScan(clearOld = true)
             }
         }
+        val forgetBtn = Button(this).apply {
+            text = "Forget Saved"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 12f
+            background = roundedBg(Color.parseColor("#1E293B"), 12, Color.parseColor("#475569"), 1)
+            setOnClickListener { MotoNavBridgeService.instance?.forgetSavedBleDevice() }
+        }
+        bleBtnRow.addView(scanBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        bleBtnRow.addView(forgetBtn, LinearLayout.LayoutParams(dp(116), dp(40)))
+        bleCard.addView(bleBtnRow)
+
         bleDevicesContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, dp(12))
+            setPadding(0, dp(10), 0, dp(4))
         }
-        val permBtn = Button(this).apply {
-            text = "Grant GPS & Bluetooth Permissions"
+        bleCard.addView(bleDevicesContainer)
+        col.addView(bleCard)
+
+        // Section 2: Round HUD Cluster Skins
+        val skinCard = makeSmartCard("2. ROUND HUD CLUSTER SKIN")
+        val skinNames = listOf("Pulsar Blue", "Beeline Gold", "KTM Orange", "Ninja Green", "Ducati Red", "Stealth White")
+        skinButtons = mutableListOf()
+        for (rowIdx in 0..1) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (colIdx in 0..2) {
+                val idx = rowIdx * 3 + colIdx
+                val btn = TextView(this).apply {
+                    text = skinNames[idx]
+                    setTextColor(Color.WHITE)
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    setPadding(dp(4), dp(10), dp(4), dp(10))
+                    background = roundedBg(Color.parseColor("#0F172A"), 10, Color.parseColor("#334155"), 1)
+                    setOnClickListener {
+                        MotoNavBridgeService.instance?.saveSettings(
+                            MotoNavBridgeService.speedLimitKmh,
+                            MotoNavBridgeService.nightModeOverride,
+                            MotoNavBridgeService.clock24h,
+                            idx
+                        )
+                        updateSmartHudSelections()
+                    }
+                }
+                skinButtons.add(btn)
+                row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (colIdx < 2) rightMargin = dp(6)
+                })
+            }
+            skinCard.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            })
+        }
+        col.addView(skinCard)
+
+        // Section 3: Speed Alert, Clock Format & Day/Night Theme
+        val prefCard = makeSmartCard("3. SPEED ALERT, CLOCK & HUD THEME")
+        val clockRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        clock12Btn = makeToggleChip("12-Hour AM/PM") {
+            MotoNavBridgeService.instance?.saveSettings(
+                MotoNavBridgeService.speedLimitKmh,
+                MotoNavBridgeService.nightModeOverride,
+                false,
+                MotoNavBridgeService.clusterSkinIdx
+            )
+            updateSmartHudSelections()
+        }
+        clock24Btn = makeToggleChip("24-Hour Clock") {
+            MotoNavBridgeService.instance?.saveSettings(
+                MotoNavBridgeService.speedLimitKmh,
+                MotoNavBridgeService.nightModeOverride,
+                true,
+                MotoNavBridgeService.clusterSkinIdx
+            )
+            updateSmartHudSelections()
+        }
+        clockRow.addView(clock12Btn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        clockRow.addView(clock24Btn, LinearLayout.LayoutParams(0, dp(38), 1f))
+        prefCard.addView(clockRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
+        val limits = listOf(60, 80, 100, 120)
+        limitButtons = mutableListOf()
+        val limitRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        limits.forEachIndexed { i, lim ->
+            val b = makeToggleChip("$lim km/h") {
+                MotoNavBridgeService.instance?.saveSettings(
+                    lim,
+                    MotoNavBridgeService.nightModeOverride,
+                    MotoNavBridgeService.clock24h,
+                    MotoNavBridgeService.clusterSkinIdx
+                )
+                updateSmartHudSelections()
+            }
+            limitButtons.add(b)
+            limitRow.addView(b, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                if (i < limits.size - 1) rightMargin = dp(6)
+            })
+        }
+        prefCard.addView(limitRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
+        val themeLabels = listOf("Auto Sunset", "Day Mode", "Night Mode")
+        themeButtons = mutableListOf()
+        val themeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        themeLabels.forEachIndexed { idx, lbl ->
+            val b = makeToggleChip(lbl) {
+                MotoNavBridgeService.instance?.saveSettings(
+                    MotoNavBridgeService.speedLimitKmh,
+                    idx,
+                    MotoNavBridgeService.clock24h,
+                    MotoNavBridgeService.clusterSkinIdx
+                )
+                updateSmartHudSelections()
+            }
+            themeButtons.add(b)
+            themeRow.addView(b, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                if (idx < themeLabels.size - 1) rightMargin = dp(6)
+            })
+        }
+        prefCard.addView(themeRow)
+        col.addView(prefCard)
+
+        // Section 4: Bike Service & Maintenance Tracker
+        val srvCard = makeSmartCard("4. BIKE SERVICE INTERVALS (KM)")
+        chainIntInput = makeNumberInput(MotoNavBridgeService.chainIntervalKm.toString())
+        chainDoneInput = makeNumberInput(MotoNavBridgeService.chainDoneKm.toInt().toString())
+        oilIntInput = makeNumberInput(MotoNavBridgeService.oilIntervalKm.toString())
+        oilDoneInput = makeNumberInput(MotoNavBridgeService.oilDoneKm.toInt().toString())
+        filterIntInput = makeNumberInput(MotoNavBridgeService.filterIntervalKm.toString())
+        filterDoneInput = makeNumberInput(MotoNavBridgeService.filterDoneKm.toInt().toString())
+
+        srvCard.addView(makeServiceRow("Chain Lube (Interval / Done)", chainIntInput, chainDoneInput))
+        srvCard.addView(makeServiceRow("Engine Oil (Interval / Done)", oilIntInput, oilDoneInput))
+        srvCard.addView(makeServiceRow("Air Filter (Interval / Done)", filterIntInput, filterDoneInput))
+
+        val saveSrvBtn = Button(this).apply {
+            text = "Sync Service Intervals to HUD"
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1E293B"), 12, null, 0)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(Color.parseColor("#059669"), 12, null, 0)
+            setOnClickListener {
+                val cI = chainIntInput.text.toString().toIntOrNull() ?: 500
+                val cD = chainDoneInput.text.toString().toDoubleOrNull() ?: 0.0
+                val oI = oilIntInput.text.toString().toIntOrNull() ?: 3000
+                val oD = oilDoneInput.text.toString().toDoubleOrNull() ?: 0.0
+                val fI = filterIntInput.text.toString().toIntOrNull() ?: 6000
+                val fD = filterDoneInput.text.toString().toDoubleOrNull() ?: 0.0
+                MotoNavBridgeService.instance?.saveServiceConfig(cI, cD, oI, oD, fI, fD)
+                Toast.makeText(this@MainActivity, "Service intervals synced to HUD!", Toast.LENGTH_SHORT).show()
+            }
+        }
+        srvCard.addView(saveSrvBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply {
+            topMargin = dp(8)
+        })
+        col.addView(srvCard)
+
+        // Section 5: System Permissions, Notifications & Live Telemetry Packet
+        val sysCard = makeSmartCard("5. SYSTEM PERMISSIONS & LIVE PACKET")
+        val permBtn = Button(this).apply {
+            text = "Grant GPS, Bluetooth & Call Permissions"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            background = roundedBg(Color.parseColor("#1E293B"), 12, Color.parseColor("#334155"), 1)
             setOnClickListener { requestAllPermissions() }
         }
         val notifBtn = Button(this).apply {
-            text = "Enable WhatsApp & Media Notification Access"
+            text = "Enable WhatsApp & Music Notification Access"
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1E293B"), 12, null, 0)
+            textSize = 12.5f
+            background = roundedBg(Color.parseColor("#1E293B"), 12, Color.parseColor("#334155"), 1)
             setOnClickListener { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
         }
-        col.addView(title)
-        col.addView(bleStatusText)
-        col.addView(scanBtn)
-        col.addView(bleDevicesContainer)
-        col.addView(permBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
-        col.addView(notifBtn)
+        lastPacketText = TextView(this).apply {
+            text = "Packet: Waiting..."
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            background = roundedBg(Color.parseColor("#090D16"), 10, Color.parseColor("#1E293B"), 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        sysCard.addView(permBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply { bottomMargin = dp(8) })
+        sysCard.addView(notifBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)).apply { bottomMargin = dp(8) })
+        sysCard.addView(lastPacketText)
+        col.addView(sysCard)
+
         scroll.addView(col)
+        updateSmartHudSelections()
         return scroll
+    }
+
+    private fun makeSmartCard(heading: String): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#111827"), 18, Color.parseColor("#1E293B"), 1)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = heading
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, 0, 0, dp(8))
+            })
+        }
+    }
+
+    private fun makeToggleChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundedBg(Color.parseColor("#0F172A"), 10, Color.parseColor("#334155"), 1)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeNumberInput(initial: String): EditText {
+        return EditText(this).apply {
+            setText(initial)
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            gravity = Gravity.END
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            background = roundedBg(Color.parseColor("#0F172A"), 8, Color.parseColor("#334155"), 1)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+    }
+
+    private fun makeServiceRow(label: String, intBox: EditText, doneBox: EditText): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                setTextColor(Color.parseColor("#E2E8F0"))
+                textSize = 12.5f
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(intBox, LinearLayout.LayoutParams(dp(68), dp(36)).apply { rightMargin = dp(6) })
+            addView(doneBox, LinearLayout.LayoutParams(dp(68), dp(36)))
+        }
+    }
+
+    private fun updateSmartHudSelections() {
+        val activeBg = roundedBg(Color.parseColor("#0C4A6E"), 10, Color.parseColor("#38BDF8"), 2)
+        val idleBg = roundedBg(Color.parseColor("#0F172A"), 10, Color.parseColor("#334155"), 1)
+
+        skinButtons.forEachIndexed { i, b ->
+            b.background = if (i == MotoNavBridgeService.clusterSkinIdx) activeBg else idleBg
+        }
+        clock12Btn.background = if (!MotoNavBridgeService.clock24h) activeBg else idleBg
+        clock24Btn.background = if (MotoNavBridgeService.clock24h) activeBg else idleBg
+
+        val limits = listOf(60, 80, 100, 120)
+        limitButtons.forEachIndexed { i, b ->
+            b.background = if (limits[i] == MotoNavBridgeService.speedLimitKmh) activeBg else idleBg
+        }
+        themeButtons.forEachIndexed { i, b ->
+            b.background = if (i == MotoNavBridgeService.nightModeOverride) activeBg else idleBg
+        }
     }
 
     private fun buildBottomNavBar(): LinearLayout {
@@ -1390,7 +1893,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 setOnClickListener { onClick() }
             }
         }
-        bar.addView(navBtn("🗺️ Mappls") {
+        bar.addView(navBtn("🗺️ Map") {
             mapPageContainer.visibility = View.VISIBLE
             statsPageScroll.visibility = View.GONE
             hudPageScroll.visibility = View.GONE
@@ -1406,6 +1909,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             mapPageContainer.visibility = View.GONE
             statsPageScroll.visibility = View.GONE
             hudPageScroll.visibility = View.VISIBLE
+            updateSmartHudSelections()
         }, LinearLayout.LayoutParams(0, dp(60), 1f))
 
         return FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(60), Gravity.BOTTOM).let { lp ->
@@ -1436,12 +1940,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 val tripKm = MotoNavBridgeService.tripDistanceMeters / 1000.0
                 statSummaryText.text = String.format(
                     Locale.US,
-                    "Current Speed: %d km/h\nMax Speed: %d km/h\nTrip Distance: %.2f km\nAltitude: %d m\nGPS Accuracy: %d m",
+                    "Current Speed: %d km/h\nMax Speed: %d km/h\nTrip Distance: %.2f km\nAltitude: %d m\nGPS Accuracy: %d m\nHeading: %s (%d°)",
                     spd, MotoNavBridgeService.maxSpeedKmh, tripKm,
-                    MotoNavBridgeService.liveAltMeters, MotoNavBridgeService.liveAccuracyMeters
+                    MotoNavBridgeService.liveAltMeters, MotoNavBridgeService.liveAccuracyMeters,
+                    compassCardinal(currentHeadingDeg), currentHeadingDeg.toInt()
                 )
 
-                bleStatusText.text = "HUD: ${MotoNavBridgeService.statusText}"
+                bleStatusText.text = "Status: ${MotoNavBridgeService.statusText}"
+                savedBleText.text = if (MotoNavBridgeService.savedBleAddress.isNotBlank()) {
+                    "Saved HUD: ${MotoNavBridgeService.savedBleAddress} (Auto-Connect ON)"
+                } else {
+                    "Saved HUD: None"
+                }
+                lastPacketText.text = "TX: ${MotoNavBridgeService.lastSentJson}"
                 refreshBleList()
 
                 if (MotoNavBridgeService.isRouteActive) {
@@ -1474,10 +1985,10 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
                     val (lat, lon) = getCurrentBestCoords()
                     if (!idleTitleText.text.startsWith("📍 You Are")) {
-                        idleTitleText.text = if (MotoNavBridgeService.hasRealGps) "GPS Locked" else MotoNavBridgeService.navStatusText
+                        idleTitleText.text = "Heading ${compassCardinal(currentHeadingDeg)} (${currentHeadingDeg.toInt()}°)"
                         idleSubText.text = String.format(
                             Locale.US,
-                            "You: %.4f, %.4f (%dm) • ESP32: %s",
+                            "GPS: %.4f, %.4f (%dm) • HUD: %s",
                             lat, lon, MotoNavBridgeService.liveAccuracyMeters, MotoNavBridgeService.statusText
                         )
                     }
@@ -1496,10 +2007,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         for (obj in devs) {
             val name = obj.optString("name", "ESP32")
             val addr = obj.optString("address", "")
+            val rssi = obj.optInt("rssi", 0)
             val isConn = addr == MotoNavBridgeService.connectedDeviceAddress
             val btn = Button(this).apply {
-                text = if (isConn) "✓ Connected: $name ($addr)" else "Connect: $name ($addr)"
+                text = if (isConn) "✓ Connected: $name ($addr)" else "Connect: $name ($addr • ${rssi}dBm)"
                 setTextColor(Color.WHITE)
+                textSize = 12f
                 background = roundedBg(if (isConn) Color.parseColor("#059669") else Color.parseColor("#1E293B"), 10, null, 0)
                 setOnClickListener { MotoNavBridgeService.instance?.connectToDeviceAddress(addr) }
             }
@@ -1525,22 +2038,27 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         }
         map.addOnMapClickListener { point ->
+            hideSuggestions()
             previewDirectionsTo(point.latitude, point.longitude, "Pinned Location")
             true
         }
 
-        val (lat, lon) = getCurrentBestCoords()
-        if (lat != 0.0 && lon != 0.0) {
-            initialZoomDone = true
-            updateUserMarker(lat, lon)
-            zoomToLocation(lat, lon, 17.5, if (is3DTilt) 50.0 else 0.0, 0.0)
+        map.getStyle { style ->
+            mapplsStyleLoaded = true
+            mapView.visibility = View.VISIBLE
+            enableLocationPuck(style)
+            val (lat, lon) = getCurrentBestCoords()
+            if (lat != 0.0 && lon != 0.0) {
+                updateUserMarker(lat, lon)
+                zoomToLocation(lat, lon, 17.5, if (is3DTilt) 50.0 else 0.0, currentHeadingDeg.toDouble())
+            }
         }
-
-        map.getStyle { style -> enableLocationPuck(style) }
     }
 
     override fun onMapError(errorCode: Int, errorMessage: String?) {
-        Toast.makeText(this, "Mappls ($errorCode): $errorMessage", Toast.LENGTH_LONG).show()
+        // Keep SmartTileMapView active seamlessly when Mappls style fails
+        mapplsStyleLoaded = false
+        mapView.visibility = View.GONE
     }
 
     @SuppressLint("MissingPermission")
@@ -1561,36 +2079,47 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun syncRoutePolylineOnMap() {
-        val map = mapplsMap ?: return
         val polyJson = MotoNavBridgeService.activeRoutePolylineJson
         if (polyJson.isNotEmpty() && polyJson != lastPolyStr) {
             try {
                 val arr = JSONArray(polyJson)
                 if (arr.length() > 1) {
                     val pts = ArrayList<LatLng>(arr.length())
+                    val tilePts = ArrayList<Pair<Double, Double>>(arr.length())
                     val bounds = LatLngBounds.Builder()
                     for (i in 0 until arr.length()) {
                         val pair = arr.getJSONArray(i)
-                        val ll = LatLng(pair.getDouble(0), pair.getDouble(1))
+                        val pLat = pair.getDouble(0)
+                        val pLon = pair.getDouble(1)
+                        val ll = LatLng(pLat, pLon)
                         pts.add(ll)
+                        tilePts.add(Pair(pLat, pLon))
                         bounds.include(ll)
                     }
-                    clearRouteVisuals()
-                    activePolyline = map.addPolyline(
-                        PolylineOptions()
-                            .addAll(pts)
-                            .color(Color.parseColor("#00A8E8"))
-                            .width(8f)
-                    )
-                    destMarker = map.addMarker(
-                        MarkerOptions()
-                            .position(pts.last())
-                            .title(MotoNavBridgeService.routeSummaryTitle)
-                    )
+                    smartTileMap.setRoutePoints(tilePts)
+                    smartTileMap.setDestinationPin(tilePts.last().first, tilePts.last().second)
+
+                    val map = mapplsMap
+                    if (map != null && mapplsStyleLoaded) {
+                        clearRouteVisuals()
+                        activePolyline = map.addPolyline(
+                            PolylineOptions()
+                                .addAll(pts)
+                                .color(Color.parseColor("#00A8E8"))
+                                .width(8f)
+                        )
+                        destMarker = map.addMarker(
+                            MarkerOptions()
+                                .position(pts.last())
+                                .title(MotoNavBridgeService.routeSummaryTitle)
+                        )
+                        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 120, 260, 120, 320), 750)
+                    }
                     lastPolyStr = polyJson
                     autoFollow = false
                     recenterFab.background = roundedBg(Color.WHITE, 14, Color.parseColor("#CBD5E1"), 1)
-                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 120, 260, 120, 260), 750)
+                    val mid = tilePts[tilePts.size / 2]
+                    smartTileMap.setCenter(mid.first, mid.second, 13.5)
                 } else if (arr.length() == 0) {
                     clearRouteVisuals()
                 }
@@ -1599,9 +2128,13 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun clearRouteVisuals() {
-        val map = mapplsMap ?: return
-        activePolyline?.let { map.removePolyline(it) }
-        destMarker?.let { map.removeMarker(it) }
+        smartTileMap.setRoutePoints(emptyList())
+        smartTileMap.clearDestinationPin()
+        val map = mapplsMap
+        if (map != null) {
+            activePolyline?.let { map.removePolyline(it) }
+            destMarker?.let { map.removeMarker(it) }
+        }
         activePolyline = null
         destMarker = null
         lastPolyStr = ""
@@ -1738,10 +2271,14 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         super.onResume()
         mapView.onResume()
         startLiveLocationUpdates()
+        sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
     }
 
     override fun onPause() {
         try { locationManager?.removeUpdates(gpsListener) } catch (_: Throwable) {}
+        try { sensorManager?.unregisterListener(this) } catch (_: Throwable) {}
         mapView.onPause()
         super.onPause()
     }
@@ -1765,5 +2302,317 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         try { locationManager?.removeUpdates(gpsListener) } catch (_: Throwable) {}
         mapView.onDestroy()
         super.onDestroy()
+    }
+
+    // LIVE RASTER TILE MAP (STREET / SATELLITE / TERRAIN / NIGHT) + DIRECTIONAL HEADING CONE
+    private class SmartTileMapView(context: Context) : View(context) {
+        private var centerLat = 22.5726
+        private var centerLon = 88.3639
+        private var zoom = 16.5
+        private var layerMode = 0 // 0=Street, 1=Satellite, 2=Terrain, 3=Night
+        private var tilt3D = true
+
+        private var userLat: Double? = null
+        private var userLon: Double? = null
+        private var headingDeg = 0f
+
+        private var destLat: Double? = null
+        private var destLon: Double? = null
+        private var routePts: List<Pair<Double, Double>> = emptyList()
+        private var poiPts: List<Pair<Double, Double>> = emptyList()
+
+        var onMapTapped: ((Double, Double) -> Unit)? = null
+        var onUserPanned: (() -> Unit)? = null
+
+        private val tileCache = ConcurrentHashMap<String, Bitmap>()
+        private val inFlight = ConcurrentHashMap<String, Boolean>()
+        private val tilePool = Executors.newFixedThreadPool(4)
+
+        private var lastTouchX = 0f
+        private var lastTouchY = 0f
+        private var downX = 0f
+        private var downY = 0f
+        private var initialPinchDist = 0f
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val routePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00A8E8")
+            strokeWidth = 12f
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val conePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#440284C7")
+            style = Paint.Style.FILL
+        }
+        private val userDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0284C7")
+            style = Paint.Style.FILL
+        }
+        private val userBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            strokeWidth = 5f
+            style = Paint.Style.STROKE
+        }
+        private val destPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DC2626") }
+        private val poiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EA580C") }
+
+        fun setCenter(lat: Double, lon: Double, z: Double) {
+            centerLat = lat
+            centerLon = lon
+            zoom = z.coerceIn(4.0, 18.0)
+            invalidate()
+        }
+
+        fun setUserLocation(lat: Double, lon: Double, heading: Float) {
+            userLat = lat
+            userLon = lon
+            headingDeg = heading
+            invalidate()
+        }
+
+        fun setHeading(heading: Float) {
+            headingDeg = heading
+            invalidate()
+        }
+
+        fun setLayerMode(mode: Int) {
+            layerMode = mode
+            tileCache.clear()
+            invalidate()
+        }
+
+        fun set3DMode(is3D: Boolean) {
+            tilt3D = is3D
+            invalidate()
+        }
+
+        fun setDestinationPin(lat: Double, lon: Double) {
+            destLat = lat
+            destLon = lon
+            invalidate()
+        }
+
+        fun clearDestinationPin() {
+            destLat = null
+            destLon = null
+            invalidate()
+        }
+
+        fun setRoutePoints(pts: List<Pair<Double, Double>>) {
+            routePts = pts
+            invalidate()
+        }
+
+        fun setPoiPins(pts: List<Pair<Double, Double>>) {
+            poiPts = pts
+            invalidate()
+        }
+
+        private fun lonToTileX(lon: Double, z: Int): Double = (lon + 180.0) / 360.0 * (1 shl z)
+        private fun latToTileY(lat: Double, z: Int): Double {
+            val rad = Math.toRadians(lat.coerceIn(-85.0, 85.0))
+            return (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / Math.PI) / 2.0 * (1 shl z)
+        }
+
+        private fun tileXToLon(tx: Double, z: Int): Double = tx / (1 shl z) * 360.0 - 180.0
+        private fun tileYToLat(ty: Double, z: Int): Double {
+            val n = Math.PI - 2.0 * Math.PI * ty / (1 shl z)
+            return Math.toDegrees(atan2(0.5 * (Math.exp(n) - Math.exp(-n)), 1.0))
+        }
+
+        private fun tileUrlFor(z: Int, x: Int, y: Int): String {
+            return when (layerMode) {
+                1 -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
+                2 -> "https://tile.opentopomap.org/$z/$x/$y.png"
+                3 -> "https://a.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
+                else -> "https://tile.openstreetmap.org/$z/$x/$y.png"
+            }
+        }
+
+        private fun getOrFetchTile(z: Int, x: Int, y: Int): Bitmap? {
+            val maxT = 1 shl z
+            val wx = ((x % maxT) + maxT) % maxT
+            if (y < 0 || y >= maxT) return null
+            val key = "$layerMode/$z/$wx/$y"
+            tileCache[key]?.let { return it }
+            if (inFlight.putIfAbsent(key, true) == null) {
+                tilePool.execute {
+                    try {
+                        val url = URL(tileUrlFor(z, wx, y))
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                            connectTimeout = 5000
+                            readTimeout = 5000
+                        }
+                        if (conn.responseCode == 200) {
+                            val bmp = BitmapFactory.decodeStream(conn.inputStream)
+                            if (bmp != null) {
+                                if (tileCache.size > 160) tileCache.clear()
+                                tileCache[key] = bmp
+                                postInvalidate()
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        inFlight.remove(key)
+                    }
+                }
+            }
+            return null
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (width <= 0 || height <= 0) return
+
+            bgPaint.color = if (layerMode == 3) Color.parseColor("#0F172A") else Color.parseColor("#E2E8F0")
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+            val zInt = zoom.toInt().coerceIn(3, 18)
+            val tilePx = (256.0 * Math.pow(2.0, zoom - zInt)).toFloat()
+            val centerTx = lonToTileX(centerLon, zInt)
+            val centerTy = latToTileY(centerLat, zInt)
+
+            val cols = (width / tilePx).toInt() + 3
+            val rows = (height / tilePx).toInt() + 3
+            val startX = centerTx.toInt() - cols / 2
+            val startY = centerTy.toInt() - rows / 2
+
+            for (tx in startX..(startX + cols)) {
+                for (ty in startY..(startY + rows)) {
+                    val left = (width / 2.0 + (tx - centerTx) * tilePx).toFloat()
+                    val top = (height / 2.0 + (ty - centerTy) * tilePx).toFloat()
+                    val bmp = getOrFetchTile(zInt, tx, ty)
+                    if (bmp != null) {
+                        val dst = android.graphics.RectF(left, top, left + tilePx + 1f, top + tilePx + 1f)
+                        canvas.drawBitmap(bmp, null, dst, null)
+                    }
+                }
+            }
+
+            fun toScreenX(lon: Double): Float = (width / 2.0 + (lonToTileX(lon, zInt) - centerTx) * tilePx).toFloat()
+            fun toScreenY(lat: Double): Float = (height / 2.0 + (latToTileY(lat, zInt) - centerTy) * tilePx).toFloat()
+
+            // Route Polyline
+            if (routePts.size > 1) {
+                val path = Path()
+                routePts.forEachIndexed { idx, pt ->
+                    val sx = toScreenX(pt.second)
+                    val sy = toScreenY(pt.first)
+                    if (idx == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                }
+                canvas.drawPath(path, routePaint)
+            }
+
+            // Nearby POI Markers
+            for (pt in poiPts) {
+                canvas.drawCircle(toScreenX(pt.second), toScreenY(pt.first), 14f, poiPaint)
+                canvas.drawCircle(toScreenX(pt.second), toScreenY(pt.first), 14f, userBorderPaint)
+            }
+
+            // Destination Pin
+            val dLat = destLat
+            val dLon = destLon
+            if (dLat != null && dLon != null) {
+                val dx = toScreenX(dLon)
+                val dy = toScreenY(dLat)
+                canvas.drawCircle(dx, dy, 18f, destPaint)
+                canvas.drawCircle(dx, dy, 18f, userBorderPaint)
+            }
+
+            // Current Location + Front Heading Cone & Arrow
+            val uLat = userLat ?: centerLat
+            val uLon = userLon ?: centerLon
+            val ux = toScreenX(uLon)
+            val uy = toScreenY(uLat)
+
+            canvas.save()
+            canvas.translate(ux, uy)
+            canvas.rotate(headingDeg)
+
+            // Forward vision cone
+            val cone = Path().apply {
+                moveTo(0f, 0f)
+                lineTo(-42f, -95f)
+                lineTo(42f, -95f)
+                close()
+            }
+            canvas.drawPath(cone, conePaint)
+
+            // Blue location puck + white front pointer arrow
+            canvas.drawCircle(0f, 0f, 20f, userDotPaint)
+            canvas.drawCircle(0f, 0f, 20f, userBorderPaint)
+            val arrow = Path().apply {
+                moveTo(0f, -13f)
+                lineTo(-9f, 7f)
+                lineTo(0f, 2f)
+                lineTo(9f, 7f)
+                close()
+            }
+            val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            canvas.drawPath(arrow, arrowPaint)
+            canvas.restore()
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val zInt = zoom.toInt().coerceIn(3, 18)
+            val tilePx = 256.0 * Math.pow(2.0, zoom - zInt)
+
+            if (event.pointerCount == 2) {
+                val dx = event.getX(0) - event.getX(1)
+                val dy = event.getY(0) - event.getY(1)
+                val dist = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                if (initialPinchDist > 10f && dist > 10f) {
+                    val ratio = dist / initialPinchDist
+                    zoom = (zoom + ln(ratio.toDouble()) / ln(2.0)).coerceIn(4.0, 18.0)
+                    invalidate()
+                }
+                initialPinchDist = dist
+                return true
+            } else {
+                initialPinchDist = 0f
+            }
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = event.x
+                    lastTouchY = event.y
+                    downX = event.x
+                    downY = event.y
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - lastTouchX
+                    val dy = event.y - lastTouchY
+                    if (Math.hypot(dx.toDouble(), dy.toDouble()) > 3.0) {
+                        val newTx = lonToTileX(centerLon, zInt) - dx / tilePx
+                        val newTy = latToTileY(centerLat, zInt) - dy / tilePx
+                        centerLon = tileXToLon(newTx, zInt)
+                        centerLat = tileYToLat(newTy, zInt)
+                        lastTouchX = event.x
+                        lastTouchY = event.y
+                        onUserPanned?.invoke()
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val moved = Math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                    if (moved < 14.0) {
+                        val tapTx = lonToTileX(centerLon, zInt) + (event.x - width / 2.0) / tilePx
+                        val tapTy = latToTileY(centerLat, zInt) + (event.y - height / 2.0) / tilePx
+                        val tapLat = tileYToLat(tapTy, zInt)
+                        val tapLon = tileXToLon(tapTx, zInt)
+                        setDestinationPin(tapLat, tapLon)
+                        onMapTapped?.invoke(tapLat, tapLon)
+                    }
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
     }
 }
