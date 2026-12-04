@@ -945,7 +945,10 @@ class MotoNavBridgeService : Service() {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-                ) return
+                ) {
+                    statusText = "BT Connect Permission Needed"
+                    return
+                }
 
                 val payload = (pkt + "\n").toByteArray(Charsets.UTF_8)
                 val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
@@ -954,16 +957,25 @@ class MotoNavBridgeService : Service() {
                     BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(ch, payload, writeType)
-                } else {
-                    ch.writeType = writeType
-                    @Suppress("DEPRECATION")
-                    ch.value = payload
-                    @Suppress("DEPRECATION")
-                    gatt.writeCharacteristic(ch)
+                val chunkSize = 20
+                var offset = 0
+                while (offset < payload.size) {
+                    val end = minOf(offset + chunkSize, payload.size)
+                    val slice = payload.copyOfRange(offset, end)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(ch, slice, writeType)
+                    } else {
+                        ch.writeType = writeType
+                        @Suppress("DEPRECATION")
+                        ch.value = slice
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(ch)
+                    }
+                    offset = end
                 }
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                statusText = "BLE Write Err: ${t.message}"
+            }
         }
     }
 
