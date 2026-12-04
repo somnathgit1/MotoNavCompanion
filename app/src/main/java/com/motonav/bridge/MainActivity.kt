@@ -50,10 +50,6 @@ import com.mappls.sdk.maps.geometry.LatLngBounds
 import com.mappls.sdk.maps.location.LocationComponentActivationOptions
 import com.mappls.sdk.maps.location.modes.CameraMode
 import com.mappls.sdk.maps.location.modes.RenderMode
-import com.mappls.sdk.services.api.autosuggest.MapplsAutoSuggest
-import com.mappls.sdk.services.api.autosuggest.MapplsAutosuggestManager
-import com.mappls.sdk.services.api.nearby.MapplsNearby
-import com.mappls.sdk.services.api.nearby.MapplsNearbyManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -278,7 +274,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun buildMapOverlayControls(parent: FrameLayout) {
-        // 1. TOP MAPPLS SEARCH BAR + QUICK PILLS + SUGGESTIONS
         topSearchCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), 0)
@@ -303,7 +298,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         searchPill.addView(badgeM, LinearLayout.LayoutParams(dp(28), dp(28)))
 
         searchInput = EditText(this).apply {
-            hint = "Search Mappls places, PIN, eLoc..."
+            hint = "Search places, PIN, petrol pump, ATM..."
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.parseColor("#0F172A"))
             textSize = 14.5f
@@ -342,7 +337,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
 
         topSearchCard.addView(searchPill)
 
-        // Quick Category Pills
         val chipScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setPadding(0, dp(8), 0, dp(4))
@@ -353,16 +347,16 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             showWhereIAm()
         })
         chipRow.addView(makeChip("⛽ Petrol Pump", "#FFF7ED", "#C2410C", "#FB923C") {
-            searchNearbyLocalPoi(category = "fuel", mapplsKeyword = "petrol pump", title = "Nearest Petrol Pumps")
+            searchNearbyLocalPoi(osmAmenity = "fuel", title = "Nearest Petrol Pumps")
         })
         chipRow.addView(makeChip("🏧 ATM", "#F0F9FF", "#0369A1", "#38BDF8") {
-            searchNearbyLocalPoi(category = "atm", mapplsKeyword = "atm", title = "Nearest ATMs")
+            searchNearbyLocalPoi(osmAmenity = "atm", title = "Nearest ATMs")
         })
         chipRow.addView(makeChip("🔧 Mechanic", "#F5F3FF", "#6D28D9", "#C4B5FD") {
-            searchNearbyLocalPoi(category = "car_repair", mapplsKeyword = "bike repair mechanic", title = "Nearest Mechanics")
+            searchNearbyLocalPoi(osmAmenity = "car_repair", title = "Nearest Mechanics")
         })
         chipRow.addView(makeChip("🏥 Hospital", "#FEF2F2", "#B91C1C", "#FCA5A5") {
-            searchNearbyLocalPoi(category = "hospital", mapplsKeyword = "hospital", title = "Nearest Hospitals")
+            searchNearbyLocalPoi(osmAmenity = "hospital", title = "Nearest Hospitals")
         })
         chipRow.addView(makeChip("🏠 Home", "#F0FDF4", "#15803D", "#4ADE80") {
             goHomeLocation()
@@ -380,7 +374,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         chipScroll.addView(chipRow)
         topSearchCard.addView(chipScroll)
 
-        // Enhanced Autosuggest Dropdown List
         suggestionsScroll = ScrollView(this).apply {
             visibility = View.GONE
             background = roundedBg(Color.WHITE, 16, Color.parseColor("#CBD5E1"), 1)
@@ -422,7 +415,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP)
         )
 
-        // 2. ACTIVE TURN-BY-TURN GREEN BANNER
         activeTurnBanner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -452,34 +444,29 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 3. RIGHT FLOATING CONTROLS: MAP LAYERS (SAT/TERRAIN/NIGHT), 2D/3D, RECENTER, VOICE
         val fabCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
         }
 
-        // Layer Switcher Button
         val layerBtn = makeLabeledFab("🛰️", "Map") {
             cycleMapViewLayer()
         }
         layerBadgeText = layerBtn.getChildAt(1) as TextView
         fabCol.addView(layerBtn)
 
-        // 2D / 3D Tilt Toggle Button
         val tiltBtn = makeLabeledFab("🧭", "3D") {
             toggle2D3DMode()
         }
         tiltBadgeText = tiltBtn.getChildAt(1) as TextView
         fabCol.addView(tiltBtn)
 
-        // Recenter My Location Button (Zooms in to 17.5x)
         recenterFab = makeLabeledFab("🎯", "Center") {
             recenterOnMyLocation()
         }
         recenterFab.background = roundedBg(Color.parseColor("#E0F2FE"), 14, Color.parseColor("#0284C7"), 2)
         fabCol.addView(recenterFab)
 
-        // Voice Button
         val voiceBtn = makeLabeledFab("🔊", "Voice") {
             MotoNavBridgeService.voiceEnabled = !MotoNavBridgeService.voiceEnabled
             voiceBadgeText.text = if (MotoNavBridgeService.voiceEnabled) "Voice" else "Muted"
@@ -495,7 +482,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 4. LEFT CLOCK + SPEEDOMETER BADGE
         val leftHudCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val clockBox = LinearLayout(this).apply {
@@ -552,7 +538,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 5A. IDLE BOTTOM STATUS CARD
         idleBottomCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(Color.WHITE, 20, Color.parseColor("#E2E8F0"), 1)
@@ -580,7 +565,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 5B. MAPPLS DIRECTIONS PREVIEW CARD (Step 1: Directions First -> Then Start)
         directionsPreviewCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -665,7 +649,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 5C. ACTIVE NAVIGATION BOTTOM CARD (Step 2: Running)
         activeNavCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -719,7 +702,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 5D. NEARBY PETROL PUMP / ATM / MECHANIC / HOSPITAL LIST SHEET
         nearbySheetCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -764,7 +746,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
             }
         )
 
-        // 5E. TURN-BY-TURN STEPS SHEET
         stepsSheetCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -852,11 +833,10 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         stepsSheetCard.visibility = View.VISIBLE
     }
 
-    // DIRECT MAPPLS STYLE SWITCHER: MAP -> SATELLITE -> TERRAIN -> NIGHT
     private fun cycleMapViewLayer() {
         val map = mapplsMap
         if (map == null) {
-            Toast.makeText(this, "Map still loading, please wait...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Map still initializing...", Toast.LENGTH_SHORT).show()
             return
         }
         mapLayerIndex = (mapLayerIndex + 1) % 4
@@ -873,7 +853,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }
     }
 
-    // DIRECT 2D / 3D TILT TOGGLE
     private fun toggle2D3DMode() {
         is3DTilt = !is3DTilt
         tiltBadgeText.text = if (is3DTilt) "3D" else "2D"
@@ -893,7 +872,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         Toast.makeText(this, if (is3DTilt) "3D Perspective View" else "2D Flat Top View", Toast.LENGTH_SHORT).show()
     }
 
-    // DIRECT RECENTER & ZOOM IN TO 17.5x ON YOUR LOCATION
     private fun recenterOnMyLocation() {
         autoFollow = true
         recenterFab.background = roundedBg(Color.parseColor("#E0F2FE"), 14, Color.parseColor("#0284C7"), 2)
@@ -972,36 +950,39 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         safeStartBridgeService()
         dirFromText.text = "● From: My Current Location"
         dirToText.text = "📍 To: $q"
-        dirEtaDistText.text = "Finding Mappls directions..."
+        dirEtaDistText.text = "Finding directions..."
         MotoNavBridgeService.instance?.planFromToRoute("My Location", q)
     }
 
-    // ENHANCED SEARCH SUGGESTIONS (MAPPLS AUTOSUGGEST + LOCAL NOMINATIM)
     private fun fetchEnhancedSuggestions(q: String) {
         val (curLat, curLon) = getCurrentBestCoords()
         Thread {
             val combined = JSONArray()
             val seen = HashSet<String>()
-
-            // 1. Native Mappls AutoSuggest SDK biased to user's GPS
             try {
-                val req = MapplsAutoSuggest.builder()
-                    .query(q)
-                    .setLocation(curLat, curLon)
-                    .build()
-                val resp = MapplsAutosuggestManager.newInstance(req).executeCall()
-                val locs = resp?.body()?.suggestedLocations
-                if (!locs.isNullOrEmpty()) {
-                    for (item in locs.take(10)) {
-                        val pLat = item.latitude ?: continue
-                        val pLon = item.longitude ?: continue
-                        val name = item.placeName ?: q
+                val enc = URLEncoder.encode(q, "UTF-8")
+                val box = "${curLon - 0.5},${curLat - 0.5},${curLon + 0.5},${curLat + 0.5}"
+                val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=12&q=$enc&viewbox=$box")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode == 200) {
+                    val arr = JSONArray(conn.inputStream.bufferedReader().readText())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val pLat = o.optDouble("lat", Double.NaN)
+                        val pLon = o.optDouble("lon", Double.NaN)
+                        if (pLat.isNaN() || pLon.isNaN()) continue
                         val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
                         if (!seen.add(key)) continue
+                        val disp = o.optString("display_name", q)
+                        val shortName = disp.substringBefore(",").trim().ifBlank { q }
                         val distKm = haversineKm(curLat, curLon, pLat, pLon)
                         combined.put(JSONObject().apply {
-                            put("name", name)
-                            put("sub", item.placeAddress ?: "")
+                            put("name", shortName)
+                            put("sub", disp)
                             put("lat", pLat)
                             put("lon", pLon)
                             put("dist", formatDistKm(distKm))
@@ -1009,41 +990,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                     }
                 }
             } catch (_: Throwable) {}
-
-            // 2. Nominatim India Fallback
-            if (combined.length() < 4) {
-                try {
-                    val enc = URLEncoder.encode(q, "UTF-8")
-                    val box = "${curLon - 0.5},${curLat - 0.5},${curLon + 0.5},${curLat + 0.5}"
-                    val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=10&q=$enc&viewbox=$box")
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
-                        connectTimeout = 5000
-                        readTimeout = 5000
-                    }
-                    if (conn.responseCode == 200) {
-                        val arr = JSONArray(conn.inputStream.bufferedReader().readText())
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            val pLat = o.optDouble("lat", Double.NaN)
-                            val pLon = o.optDouble("lon", Double.NaN)
-                            if (pLat.isNaN() || pLon.isNaN()) continue
-                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
-                            if (!seen.add(key)) continue
-                            val disp = o.optString("display_name", q)
-                            val shortName = disp.substringBefore(",").trim().ifBlank { q }
-                            val distKm = haversineKm(curLat, curLon, pLat, pLon)
-                            combined.put(JSONObject().apply {
-                                put("name", shortName)
-                                put("sub", disp)
-                                put("lat", pLat)
-                                put("lon", pLon)
-                                put("dist", formatDistKm(distKm))
-                            })
-                        }
-                    }
-                } catch (_: Throwable) {}
-            }
 
             runOnUiThread {
                 suggestionsContainer.removeAllViews()
@@ -1102,39 +1048,55 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         }.start()
     }
 
-    // STRICTLY LOCAL (< 25 KM) NEARBY PETROL PUMP / ATM / MECHANIC / HOSPITAL SEARCH
-    private fun searchNearbyLocalPoi(category: String, mapplsKeyword: String, title: String) {
+    // STRICTLY LOCAL (< 25 KM) OVERPASS + BOUNDED NOMINATIM SEARCH FOR ATM / FUEL / MECHANIC / HOSPITAL
+    private fun searchNearbyLocalPoi(osmAmenity: String, title: String) {
         hideKeyboard()
         suggestionsScroll.visibility = View.GONE
         startLiveLocationUpdates()
         val (lat, lon) = getCurrentBestCoords()
 
-        Toast.makeText(this, "Finding $title within 15 km...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Finding $title near your GPS...", Toast.LENGTH_SHORT).show()
 
         Thread {
             val found = mutableListOf<JSONObject>()
             val seen = HashSet<String>()
 
-            // 1. Native Mappls Nearby API (10 km radius around user's exact GPS)
+            // 1. Overpass API exact radius around user's GPS (8 km)
             try {
-                val req = MapplsNearby.builder()
-                    .setLocation(lat, lon)
-                    .keyword(mapplsKeyword)
-                    .radius(10000)
-                    .build()
-                val resp = MapplsNearbyManager.newInstance(req).executeCall()
-                val locs = resp?.body()?.suggestedLocations
-                if (!locs.isNullOrEmpty()) {
-                    for (loc in locs.take(10)) {
-                        val pLat = loc.latitude ?: continue
-                        val pLon = loc.longitude ?: continue
+                val query = "[out:json][timeout:10];(node[\"amenity\"=\"$osmAmenity\"](around:8000,$lat,$lon);way[\"amenity\"=\"$osmAmenity\"](around:8000,$lat,$lon););out center 15;"
+                val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(query, "UTF-8"))
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                }
+                if (conn.responseCode == 200) {
+                    val elements = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("elements") ?: JSONArray()
+                    for (i in 0 until elements.length()) {
+                        val el = elements.getJSONObject(i)
+                        val tags = el.optJSONObject("tags") ?: JSONObject()
+                        val center = el.optJSONObject("center")
+                        val pLat = center?.optDouble("lat") ?: el.optDouble("lat", Double.NaN)
+                        val pLon = center?.optDouble("lon") ?: el.optDouble("lon", Double.NaN)
+                        if (pLat.isNaN() || pLon.isNaN()) continue
                         val dKm = haversineKm(lat, lon, pLat, pLon)
-                        if (dKm > 25.0) continue // Discard anything far away
+                        if (dKm > 25.0) continue
                         val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
                         if (!seen.add(key)) continue
+
+                        val rawName = tags.optString("name", "")
+                        val brand = tags.optString("brand", tags.optString("operator", ""))
+                        val name = when {
+                            rawName.isNotBlank() -> rawName
+                            brand.isNotBlank() -> "$brand ${title.removePrefix("Nearest ").removeSuffix("s")}"
+                            else -> title.removePrefix("Nearest ").removeSuffix("s")
+                        }
+                        val sub = tags.optString("addr:street", tags.optString("addr:suburb", ""))
+                            .ifBlank { String.format(Locale.US, "%.4f, %.4f", pLat, pLon) }
+
                         found.add(JSONObject().apply {
-                            put("name", loc.placeName ?: title)
-                            put("sub", loc.placeAddress ?: "")
+                            put("name", name)
+                            put("sub", sub)
                             put("lat", pLat)
                             put("lon", pLon)
                             put("distKm", dKm)
@@ -1143,59 +1105,55 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 }
             } catch (_: Throwable) {}
 
-            // 2. Bounded Nominatim Local Search (bounded=1 inside ±0.14 deg ≈ 15 km box)
-            if (found.size < 4) {
-                val queries = when (category) {
-                    "fuel" -> listOf("petrol pump", "fuel", "IndianOil", "HP petrol", "Bharat Petroleum")
-                    "atm" -> listOf("atm", "SBI ATM", "HDFC ATM", "ICICI ATM", "Axis ATM")
-                    "car_repair" -> listOf("mechanic", "motorcycle repair", "bike service")
-                    else -> listOf("hospital", "clinic")
+            // 2. Bounded Nominatim Fallback (bounded=1 inside ±0.10 deg ≈ 11 km box)
+            if (found.size < 3) {
+                val qStr = when (osmAmenity) {
+                    "fuel" -> "petrol pump"
+                    "atm" -> "atm"
+                    "car_repair" -> "mechanic"
+                    else -> "hospital"
                 }
-                val box = "${lon - 0.14},${lat - 0.14},${lon + 0.14},${lat + 0.14}"
-                for (q in queries) {
-                    try {
-                        val enc = URLEncoder.encode(q, "UTF-8")
-                        val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=10&q=$enc&viewbox=$box&bounded=1")
-                        val conn = (url.openConnection() as HttpURLConnection).apply {
-                            setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
-                            connectTimeout = 5000
-                            readTimeout = 5000
+                try {
+                    val enc = URLEncoder.encode(qStr, "UTF-8")
+                    val box = "${lon - 0.10},${lat - 0.10},${lon + 0.10},${lat + 0.10}"
+                    val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=10&q=$enc&viewbox=$box&bounded=1")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                    }
+                    if (conn.responseCode == 200) {
+                        val arr = JSONArray(conn.inputStream.bufferedReader().readText())
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val pLat = o.optDouble("lat", Double.NaN)
+                            val pLon = o.optDouble("lon", Double.NaN)
+                            if (pLat.isNaN() || pLon.isNaN()) continue
+                            val dKm = haversineKm(lat, lon, pLat, pLon)
+                            if (dKm > 25.0) continue
+                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
+                            if (!seen.add(key)) continue
+                            val disp = o.optString("display_name", title)
+                            val shortName = disp.substringBefore(",").trim().ifBlank { title }
+                            found.add(JSONObject().apply {
+                                put("name", shortName)
+                                put("sub", disp)
+                                put("lat", pLat)
+                                put("lon", pLon)
+                                put("distKm", dKm)
+                            })
                         }
-                        if (conn.responseCode == 200) {
-                            val arr = JSONArray(conn.inputStream.bufferedReader().readText())
-                            for (i in 0 until arr.length()) {
-                                val o = arr.getJSONObject(i)
-                                val pLat = o.optDouble("lat", Double.NaN)
-                                val pLon = o.optDouble("lon", Double.NaN)
-                                if (pLat.isNaN() || pLon.isNaN()) continue
-                                val dKm = haversineKm(lat, lon, pLat, pLon)
-                                if (dKm > 25.0) continue // Never show 1200 km results
-                                val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
-                                if (!seen.add(key)) continue
-                                val disp = o.optString("display_name", title)
-                                val shortName = disp.substringBefore(",").trim().ifBlank { title }
-                                found.add(JSONObject().apply {
-                                    put("name", shortName)
-                                    put("sub", disp)
-                                    put("lat", pLat)
-                                    put("lon", pLon)
-                                    put("distKm", dKm)
-                                })
-                            }
-                        }
-                    } catch (_: Throwable) {}
-                    if (found.size >= 8) break
-                }
+                    }
+                } catch (_: Throwable) {}
             }
 
-            // Sort strictly nearest first
             found.sortBy { it.optDouble("distKm", 999.0) }
 
             runOnUiThread {
                 nearbyItemsList.removeAllViews()
                 clearPoiMarkers()
                 if (found.isEmpty()) {
-                    Toast.makeText(this, "No $title found within 15 km of your GPS.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "No $title found near your GPS.", Toast.LENGTH_LONG).show()
                     return@runOnUiThread
                 }
 
