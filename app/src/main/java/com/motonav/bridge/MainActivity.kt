@@ -978,98 +978,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
         suggestionsScroll.visibility = View.GONE
         startLiveLocationUpdates()
         val (lat, lon) = getCurrentBestCoords()
-        val keyword = if (isFuel) "petrol pump" else "atm"
-        val osmTag = if (isFuel) "fuel" else "atm"
+        val queries = if (isFuel) listOf("petrol pump", "fuel station", "IndianOil", "HP petrol") else listOf("atm", "SBI ATM", "HDFC ATM", "ICICI ATM")
 
-        Toast.makeText(this, "Finding $title near you...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Searching $title...", Toast.LENGTH_SHORT).show()
 
         Thread {
             val found = mutableListOf<JSONObject>()
+            val seenKeys = HashSet<String>()
 
-            // 1. Mappls Nearby
-            try {
-                val reqClass = Class.forName("com.mappls.sdk.services.api.nearby.MapplsNearby")
-                val builder = reqClass.getMethod("builder").invoke(null)
-                val bClass = builder.javaClass
-                bClass.getMethod("setLocation", Double::class.javaObjectType, Double::class.javaObjectType)
-                    .invoke(builder, lat, lon)
-                bClass.getMethod("keyword", String::class.java).invoke(builder, keyword)
-                bClass.getMethod("radius", Int::class.javaObjectType).invoke(builder, 10000)
-                val request = bClass.getMethod("build").invoke(builder)
-
-                val mgrClass = Class.forName("com.mappls.sdk.services.api.nearby.MapplsNearbyManager")
-                val mgr = mgrClass.getMethod("newInstance", reqClass).invoke(null, request)
-                val resp = mgrClass.getMethod("executeCall").invoke(mgr)
-                val body = resp?.javaClass?.getMethod("body")?.invoke(resp)
-                val locs = body?.javaClass?.getMethod("getSuggestedLocations")?.invoke(body) as? List<*>
-                if (!locs.isNullOrEmpty()) {
-                    for (loc in locs.take(8)) {
-                        if (loc == null) continue
-                        val pName = loc.javaClass.getMethod("getPlaceName").invoke(loc) as? String ?: title
-                        val pAddr = loc.javaClass.getMethod("getPlaceAddress").invoke(loc) as? String ?: ""
-                        val pLat = loc.javaClass.getMethod("getLatitude").invoke(loc) as? Double ?: continue
-                        val pLon = loc.javaClass.getMethod("getLongitude").invoke(loc) as? Double ?: continue
-                        val distKm = haversineKm(lat, lon, pLat, pLon)
-                        found.add(JSONObject().apply {
-                            put("name", pName)
-                            put("sub", pAddr)
-                            put("lat", pLat)
-                            put("lon", pLon)
-                            put("distKm", distKm)
-                        })
-                    }
-                }
-            } catch (_: Throwable) {}
-
-            // 2. Overpass API radius search (within 10,000 m)
-            if (found.isEmpty()) {
+            for (q in queries) {
                 try {
-                    val overpassQuery = "[out:json][timeout:10];(node[\"amenity\"=\"$osmTag\"](around:10000,$lat,$lon);way[\"amenity\"=\"$osmTag\"](around:10000,$lat,$lon););out center 20;"
-                    val url = URL("https://overpass-api.de/api/interpreter?data=" + URLEncoder.encode(overpassQuery, "UTF-8"))
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
-                        connectTimeout = 7000
-                        readTimeout = 7000
-                    }
-                    if (conn.responseCode == 200) {
-                        val rootJson = JSONObject(conn.inputStream.bufferedReader().readText())
-                        val elements = rootJson.optJSONArray("elements") ?: JSONArray()
-                        for (i in 0 until elements.length()) {
-                            val el = elements.getJSONObject(i)
-                            val tags = el.optJSONObject("tags") ?: JSONObject()
-                            val center = el.optJSONObject("center")
-                            val pLat = center?.optDouble("lat") ?: el.optDouble("lat", Double.NaN)
-                            val pLon = center?.optDouble("lon") ?: el.optDouble("lon", Double.NaN)
-                            if (pLat.isNaN() || pLon.isNaN()) continue
-
-                            val brand = tags.optString("brand", "")
-                            val operator = tags.optString("operator", "")
-                            val rawName = tags.optString("name", "")
-                            val displayName = when {
-                                rawName.isNotBlank() -> rawName
-                                brand.isNotBlank() -> "$brand ${if (isFuel) "Petrol Pump" else "ATM"}"
-                                operator.isNotBlank() -> "$operator ${if (isFuel) "Fuel Station" else "ATM"}"
-                                else -> if (isFuel) "Petrol Pump" else "ATM"
-                            }
-                            val street = tags.optString("addr:street", tags.optString("addr:full", ""))
-                            val distKm = haversineKm(lat, lon, pLat, pLon)
-                            found.add(JSONObject().apply {
-                                put("name", displayName)
-                                put("sub", street.ifBlank { String.format(Locale.US, "%.4f, %.4f", pLat, pLon) })
-                                put("lat", pLat)
-                                put("lon", pLon)
-                                put("distKm", distKm)
-                            })
-                        }
-                    }
-                } catch (_: Throwable) {}
-            }
-
-            // 3. Nominatim nearby search fallback
-            if (found.isEmpty()) {
-                try {
-                    val qEnc = URLEncoder.encode(if (isFuel) "petrol pump" else "atm", "UTF-8")
-                    val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=8&q=$qEnc&viewbox=${lon - 0.15},${lat + 0.15},${lon + 0.15},${lat - 0.15}&bounded=1")
+                    val enc = URLEncoder.encode(q, "UTF-8")
+                    val box = "${lon - 0.12},${lat - 0.12},${lon + 0.12},${lat + 0.12}"
+                    val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=8&q=$enc&viewbox=$box")
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
                         connectTimeout = 5000
@@ -1079,8 +1000,12 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                         val arr = JSONArray(conn.inputStream.bufferedReader().readText())
                         for (i in 0 until arr.length()) {
                             val o = arr.getJSONObject(i)
-                            val pLat = o.optDouble("lat")
-                            val pLon = o.optDouble("lon")
+                            val pLat = o.optDouble("lat", Double.NaN)
+                            val pLon = o.optDouble("lon", Double.NaN)
+                            if (pLat.isNaN() || pLon.isNaN()) continue
+                            val key = "${String.format(Locale.US, "%.4f", pLat)},${String.format(Locale.US, "%.4f", pLon)}"
+                            if (!seenKeys.add(key)) continue
+
                             val disp = o.optString("display_name", title)
                             val shortName = disp.substringBefore(",").trim().ifBlank { title }
                             val distKm = haversineKm(lat, lon, pLat, pLon)
@@ -1094,6 +1019,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                         }
                     }
                 } catch (_: Throwable) {}
+                if (found.size >= 6) break
             }
 
             found.sortBy { it.optDouble("distKm", 999.0) }
@@ -1166,7 +1092,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
                 fallbackMapView.setNearbyPins(pinCoords)
                 nearbySheetCard.visibility = View.VISIBLE
                 autoFollow = false
-                moveCameraTo(lat, lon, 13.5, 25.0, 0.0)
+                moveCameraTo(lat, lon, 14.5, 25.0, 0.0)
             }
         }.start()
     }
@@ -1542,13 +1468,15 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback {
     }
 
     private fun recenterMapCamera() {
+        autoFollow = true
         val (lat, lon) = getCurrentBestCoords()
         if (lat == 0.0 && lon == 0.0) return
+        val targetZoom = if (MotoNavBridgeService.isRouteActive) 18.0 else 17.5
         moveCameraTo(
             lat,
             lon,
-            if (MotoNavBridgeService.isRouteActive) 17.2 else 16.0,
-            if (is3DTilt) 55.0 else 0.0,
+            targetZoom,
+            if (is3DTilt) 50.0 else 0.0,
             if (is3DTilt) MotoNavBridgeService.liveBearing.toDouble() else 0.0
         )
     }

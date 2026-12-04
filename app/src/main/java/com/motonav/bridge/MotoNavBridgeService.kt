@@ -840,48 +840,134 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
         }
     }
 
-    fun planFromToRoute(fromQuery: String, toQuery: String) {
-        if (toQuery.isBlank()) {
-            navStatusText = "Enter destination (To)"
-            return
-        }
-        navStatusText = "Finding places..."
-        netExecutor.execute {
+    fun planFromToRoute(fromText: String, toText: String) {
+        Thread {
             try {
-                var startLat = liveLat
-                var startLon = liveLon
-                var startName = "My Location"
-
-                val cleanFrom = fromQuery.trim()
-                if (cleanFrom.isNotEmpty() && !cleanFrom.equals("My Location", ignoreCase = true) && !cleanFrom.equals("Current Location", ignoreCase = true)) {
-                    val fromPlace = geocodePlace(cleanFrom)
-                    if (fromPlace == null) {
-                        navStatusText = "Start place not found"
-                        return@execute
-                    }
-                    startLat = fromPlace.first
-                    startLon = fromPlace.second
-                    startName = fromPlace.third
+                val startCoords = if (fromText.equals("My Location", true) || fromText.isBlank()) {
+                    Pair(liveLat, liveLon)
+                } else {
+                    geocodeText(fromText) ?: Pair(liveLat, liveLon)
                 }
+                val dest = geocodeText(toText) ?: return@Thread
+                fetchAndStoreRoute(startCoords.first, startCoords.second, dest.first, dest.second, dest.third, autoStart = false)
+            } catch (_: Throwable) {}
+        }.start()
+    }
 
-                val toPlace = geocodePlace(toQuery.trim())
-                if (toPlace == null) {
-                    navStatusText = "Destination not found"
-                    return@execute
-                }
+    fun routeToCoordinates(lat: Double, lon: Double, label: String, autoStart: Boolean = false) {
+        selectedPinLat = lat
+        selectedPinLon = lon
+        selectedPinLabel = label
+        Thread {
+            try {
+                fetchAndStoreRoute(liveLat, liveLon, lat, lon, label, autoStart = autoStart)
+            } catch (_: Throwable) {}
+        }.start()
+    }
 
-                selectedPinLat = toPlace.first
-                selectedPinLon = toPlace.second
-                selectedPinLabel = toPlace.third
-                waypoints.clear()
-                waypoints.add(Waypoint(toPlace.first, toPlace.second, toPlace.third))
-                syncWaypointsJson()
-                offRouteStreak = 0
-                recomputeMultiWaypointRoute(startLat, startLon, startName, autoResumeActive = false)
-            } catch (e: Exception) {
-                navStatusText = "Search error: ${e.message?.take(22)}"
+    private fun geocodeText(query: String): Triple<Double, Double, String>? {
+        val enc = URLEncoder.encode(query, "UTF-8")
+        val url = URL("https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=in&limit=1&q=$enc")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+            connectTimeout = 5000
+            readTimeout = 5000
+        }
+        if (conn.responseCode != 200) return null
+        val arr = JSONArray(conn.inputStream.bufferedReader().readText())
+        if (arr.length() == 0) return null
+        val obj = arr.getJSONObject(0)
+        val lat = obj.optDouble("lat", Double.NaN)
+        val lon = obj.optDouble("lon", Double.NaN)
+        if (lat.isNaN() || lon.isNaN()) return null
+        val name = obj.optString("display_name", query).substringBefore(",").trim().ifBlank { query }
+        return Triple(lat, lon, name)
+    }
+
+    private fun fetchAndStoreRoute(
+        startLat: Double,
+        startLon: Double,
+        destLat: Double,
+        destLon: Double,
+        destLabel: String,
+        autoStart: Boolean
+    ) {
+        val osrmUrl = URL(
+            "https://router.project-osrm.org/route/v1/driving/$startLon,$startLat;$destLon,$destLat?overview=full&geometries=geojson&steps=true"
+        )
+        val conn = (osrmUrl.openConnection() as HttpURLConnection).apply {
+            setRequestProperty("User-Agent", "MotoNavCompanion/1.0")
+            connectTimeout = 6000
+            readTimeout = 6000
+        }
+        if (conn.responseCode != 200) return
+        val json = JSONObject(conn.inputStream.bufferedReader().readText())
+        val routes = json.optJSONArray("routes") ?: return
+        if (routes.length() == 0) return
+
+        val route = routes.getJSONObject(0)
+        val distMeters = route.optDouble("distance", 0.0)
+        val durSec = route.optDouble("duration", 0.0)
+        val coords = route.optJSONObject("geometry")?.optJSONArray("coordinates") ?: JSONArray()
+
+        val latLonList = JSONArray()
+        for (i in 0 until coords.length()) {
+            val c = coords.getJSONArray(i)
+            latLonList.put(JSONArray().put(c.optDouble(1)).put(c.optDouble(0)))
+        }
+
+        val stepsArr = JSONArray()
+        val legs = route.optJSONArray("legs") ?: JSONArray()
+        if (legs.length() > 0) {
+            val steps = legs.getJSONObject(0).optJSONArray("steps") ?: JSONArray()
+            for (s in 0 until steps.length()) {
+                val st = steps.getJSONObject(s)
+                val maneuver = st.optJSONObject("maneuver")
+                val dir = maneuver?.optString("modifier", "Continue")?.replace("-", " ")?.replaceFirstChar { it.uppercase() } ?: "Continue"
+                val road = st.optString("name", "").ifBlank { "Route" }
+                val sDist = st.optDouble("distance", 0.0)
+                stepsArr.put(JSONObject().apply {
+                    put("dir", dir)
+                    put("road", road)
+                    put("dist", if (sDist >= 1000) String.format(Locale.US, "%.1f km", sDist / 1000.0) else "${sDist.toInt()} m")
+                })
             }
         }
+
+        val distText = if (distMeters >= 1000) String.format(Locale.US, "%.1f km", distMeters / 1000.0) else "${distMeters.toInt()} m"
+        val mins = (durSec / 60.0).toInt().coerceAtLeast(1)
+        val etaText = if (mins >= 60) "${mins / 60} hr ${mins % 60} min ($distText)" else "$mins min ($distText)"
+
+        val firstStep = if (stepsArr.length() > 0) stepsArr.getJSONObject(0) else null
+        val firstTurn = if (firstStep != null) {
+            "${firstStep.optString("dist", distText)} • ${firstStep.optString("road", destLabel)}"
+        } else {
+            "$distText • $destLabel"
+        }
+
+        activeRoutePolylineJson = latLonList.toString()
+        stepsListJson = stepsArr.toString()
+        routeSummaryTitle = destLabel
+        etaSummary = etaText
+        nextTurnBanner = firstTurn
+        isRoutePreview = !autoStart
+        isRouteActive = autoStart
+
+        syncHudPacket(destLabel, etaText, firstTurn)
+    }
+
+    private fun syncHudPacket(destLabel: String, etaText: String, turnText: String) {
+        try {
+            val pkt = JSONObject().apply {
+                put("dest", destLabel)
+                put("eta", etaText)
+                put("turn", turnText)
+                put("spd", liveSpeedKmh)
+                put("active", isRouteActive)
+            }.toString()
+            lastSentJson = pkt
+            sendBleNotification(pkt)
+        } catch (_: Throwable) {}
     }
 
     private fun resolveMapplsEloc(eLoc: String): Pair<Double, Double>? {
