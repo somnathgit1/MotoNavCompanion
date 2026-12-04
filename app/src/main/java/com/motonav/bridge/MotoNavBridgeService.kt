@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.BluetoothLeScanner
@@ -34,7 +35,9 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -46,8 +49,11 @@ class MotoNavBridgeService : Service() {
         private const val CHANNEL_ID = "motonav_bridge_channel"
         private const val NOTIF_ID = 1001
 
-        private val HUD_SERVICE_UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
-        private val HUD_RX_CHAR_UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
+        // Matches ESP32 MotoNav-Bridge GATT UUIDs
+        val MOTONAV_SERVICE_UUID: UUID = UUID.fromString("7b6a0001-7a5d-4f2a-9b1d-2f4a6c8e0001")
+        val MOTONAV_RX_UUID: UUID      = UUID.fromString("7b6a0002-7a5d-4f2a-9b1d-2f4a6c8e0001")
+        val MOTONAV_TX_UUID: UUID      = UUID.fromString("7b6a0003-7a5d-4f2a-9b1d-2f4a6c8e0001")
+        private val CCCD_UUID: UUID    = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         @Volatile
         var instance: MotoNavBridgeService? = null
@@ -193,18 +199,26 @@ class MotoNavBridgeService : Service() {
         @Volatile
         var lastSentJson: String = "None"
 
+        @Volatile
+        var lastEspCmd: String = ""
+
         val discoveredDevices = ConcurrentHashMap<String, JSONObject>()
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private var locationManager: LocationManager? = null
     private var bluetoothGatt: BluetoothGatt? = null
-    private var writeCharacteristic: BluetoothGattCharacteristic? = null
+    private var rxCharacteristic: BluetoothGattCharacteristic? = null
     private var bleScanner: BluetoothLeScanner? = null
     private var isScanning = false
     private var lastLocation: Location? = null
     private var lastAltitudeMeters: Double? = null
+    private var lastStepDir: String = "STRAIGHT"
+    private var lastStepDist: String = "200 m"
+    private var lastStepRoad: String = "Following Route"
+    private var lastStepThen: String = ""
     private val waypoints = mutableListOf<Triple<Double, Double, String>>()
+    private val txBuffer = StringBuilder()
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
@@ -216,7 +230,6 @@ class MotoNavBridgeService : Service() {
                 movedMeters = prev.distanceTo(loc).toDouble()
             }
 
-            // 15m stationary drift filter when reported speed is very low
             val rawSpeedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).toInt() else 0
             val effectiveSpeed = if (rawSpeedKmh < 3 && movedMeters < 15.0) 0 else rawSpeedKmh
 
@@ -247,9 +260,7 @@ class MotoNavBridgeService : Service() {
             if (prev != null && effectiveSpeed > 1 && movedMeters in 2.0..500.0) {
                 tripDistanceMeters += movedMeters
                 totalJourneyMeters += movedMeters
-                if (isRouteActive) {
-                    activeJourneyMeters += movedMeters
-                }
+                if (isRouteActive) activeJourneyMeters += movedMeters
                 chainDoneKm += movedMeters / 1000.0
                 oilDoneKm += movedMeters / 1000.0
                 filterDoneKm += movedMeters / 1000.0
@@ -269,12 +280,8 @@ class MotoNavBridgeService : Service() {
     private val tickerRunnable = object : Runnable {
         override fun run() {
             totalDurationSeconds += 1L
-            if (liveSpeedKmh > 1) {
-                movingTimeSeconds += 1L
-            }
-            if (isRouteActive) {
-                activeJourneySeconds += 1L
-            }
+            if (liveSpeedKmh > 1) movingTimeSeconds += 1L
+            if (isRouteActive) activeJourneySeconds += 1L
             pushHudTelemetry()
             handler.postDelayed(this, 1000L)
         }
@@ -305,14 +312,10 @@ class MotoNavBridgeService : Service() {
         handler.removeCallbacks(tickerRunnable)
         saveCumulativeStats()
         stopBleScan(clearOld = false)
-        try {
-            locationManager?.removeUpdates(locationListener)
-        } catch (_: Throwable) {}
-        try {
-            bluetoothGatt?.close()
-        } catch (_: Throwable) {}
+        try { locationManager?.removeUpdates(locationListener) } catch (_: Throwable) {}
+        try { bluetoothGatt?.close() } catch (_: Throwable) {}
         bluetoothGatt = null
-        writeCharacteristic = null
+        rxCharacteristic = null
         connectedDeviceAddress = ""
         if (instance === this) instance = null
         super.onDestroy()
@@ -368,6 +371,7 @@ class MotoNavBridgeService : Service() {
             .putBoolean("clock24h", is24h)
             .putInt("skinIdx", skinIdx)
             .apply()
+        pushCfgPacket()
         pushHudTelemetry()
     }
 
@@ -386,6 +390,7 @@ class MotoNavBridgeService : Service() {
             .putInt("filterInt", fInt)
             .putFloat("filterDone", fDone.toFloat())
             .apply()
+        pushCfgPacket()
         pushHudTelemetry()
     }
 
@@ -474,14 +479,7 @@ class MotoNavBridgeService : Service() {
                 waypoints.clear()
                 waypoints.add(dest)
                 syncWaypointsJson()
-                fetchAndStoreRoute(
-                    startCoords.first,
-                    startCoords.second,
-                    dest.first,
-                    dest.second,
-                    dest.third,
-                    autoStart = false
-                )
+                fetchAndStoreRoute(startCoords.first, startCoords.second, dest.first, dest.second, dest.third, autoStart = false)
             } catch (_: Throwable) {}
         }.start()
     }
@@ -662,11 +660,13 @@ class MotoNavBridgeService : Service() {
         val etaText = if (mins >= 60) "${mins / 60} hr ${mins % 60} min ($distText)" else "$mins min ($distText)"
 
         val firstStep = if (stepsArr.length() > 0) stepsArr.getJSONObject(0) else null
-        val firstTurn = if (firstStep != null) {
-            "${firstStep.optString("dist", distText)} • ${firstStep.optString("road", destLabel)}"
-        } else {
-            "$distText • $destLabel"
-        }
+        val secondStep = if (stepsArr.length() > 1) stepsArr.getJSONObject(1) else null
+        lastStepDir = firstStep?.optString("dir", "STRAIGHT") ?: "STRAIGHT"
+        lastStepDist = firstStep?.optString("dist", distText) ?: distText
+        lastStepRoad = firstStep?.optString("road", destLabel) ?: destLabel
+        lastStepThen = if (secondStep != null) "Then ${secondStep.optString("dist", "")} ${secondStep.optString("dir", "")}".trim() else ""
+
+        val firstTurn = "$lastStepDist • $lastStepRoad"
 
         activeRoutePolylineJson = latLonList.toString()
         stepsListJson = stepsArr.toString()
@@ -773,9 +773,9 @@ class MotoNavBridgeService : Service() {
             val dev = result?.device ?: return
             val addr = dev.address ?: return
             val name = try {
-                dev.name?.takeIf { it.isNotBlank() } ?: (result.scanRecord?.deviceName ?: "ESP32 HUD")
+                dev.name?.takeIf { it.isNotBlank() } ?: (result.scanRecord?.deviceName ?: "MotoNav-Bridge")
             } catch (_: Throwable) {
-                "ESP32 HUD"
+                "MotoNav-Bridge"
             }
             val isMotoNav = name.contains("MotoNav", true) || name.contains("HUD", true) || name.contains("ESP32", true)
             discoveredDevices[addr] = JSONObject().apply {
@@ -784,7 +784,7 @@ class MotoNavBridgeService : Service() {
                 put("rssi", result.rssi)
                 put("isMotoNav", isMotoNav)
             }
-            if (savedBleAddress.equals(addr, true) && connectedDeviceAddress.isBlank()) {
+            if ((savedBleAddress.equals(addr, true) || name.equals("MotoNav-Bridge", true)) && connectedDeviceAddress.isBlank()) {
                 connectToDeviceAddress(addr)
             }
         }
@@ -816,7 +816,7 @@ class MotoNavBridgeService : Service() {
             .putString("savedBleAddr", address)
             .apply()
 
-        statusText = "Connecting..."
+        statusText = "Connecting to MotoNav-Bridge..."
         try {
             bluetoothGatt?.close()
             bluetoothGatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
@@ -832,7 +832,7 @@ class MotoNavBridgeService : Service() {
             bluetoothGatt?.close()
         } catch (_: Throwable) {}
         bluetoothGatt = null
-        writeCharacteristic = null
+        rxCharacteristic = null
         connectedDeviceAddress = ""
         statusText = "Disconnected"
         pushHudTelemetry()
@@ -846,6 +846,37 @@ class MotoNavBridgeService : Service() {
         disconnectBleDevice()
     }
 
+    private fun handleEsp32Command(cmdJson: String) {
+        lastEspCmd = cmdJson
+        try {
+            val obj = JSONObject(cmdJson)
+            val cmd = obj.optString("cmd", "")
+            handler.post {
+                when (cmd) {
+                    "go_home" -> {
+                        val sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        val raw = sp.getString("place_Home", "") ?: ""
+                        if (raw.isNotEmpty()) {
+                            val homeObj = JSONObject(raw)
+                            routeToCoordinates(homeObj.optDouble("lat"), homeObj.optDouble("lon"), "Home", autoStart = true)
+                        }
+                    }
+                    "find_fuel" -> findNearestPetrolPump(autoStart = true)
+                    "find_atm" -> findNearestAtm(autoStart = true)
+                    "skip_stop" -> skipNextWaypoint()
+                    "reset_chain" -> { chainDoneKm = 0.0; saveServiceConfig(chainIntervalKm, 0.0, oilIntervalKm, oilDoneKm, filterIntervalKm, filterDoneKm) }
+                    "reset_oil" -> { oilDoneKm = 0.0; saveServiceConfig(chainIntervalKm, chainDoneKm, oilIntervalKm, 0.0, filterIntervalKm, filterDoneKm) }
+                    "reset_filter" -> { filterDoneKm = 0.0; saveServiceConfig(chainIntervalKm, chainDoneKm, oilIntervalKm, oilDoneKm, filterIntervalKm, 0.0) }
+                    "toggle_bt" -> {
+                        if (connectedDeviceAddress.isNotBlank()) disconnectBleDevice()
+                        else if (savedBleAddress.isNotBlank()) connectToDeviceAddress(savedBleAddress)
+                        else startBleScan(clearOld = true)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -853,19 +884,15 @@ class MotoNavBridgeService : Service() {
                 connectedDeviceAddress = gatt.device?.address ?: savedBleAddress
                 statusText = "Connected (Negotiating MTU...)"
                 try {
-                    if (!gatt.requestMtu(512)) {
-                        gatt.discoverServices()
-                    }
+                    if (!gatt.requestMtu(512)) gatt.discoverServices()
                 } catch (_: Throwable) {
                     try { gatt.discoverServices() } catch (_: Throwable) {}
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedDeviceAddress = ""
-                writeCharacteristic = null
+                rxCharacteristic = null
                 statusText = "Disconnected"
-                try {
-                    gatt.close()
-                } catch (_: Throwable) {}
+                try { gatt.close() } catch (_: Throwable) {}
                 bluetoothGatt = null
             }
         }
@@ -873,109 +900,143 @@ class MotoNavBridgeService : Service() {
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             statusText = "Connected (MTU $mtu)"
-            try {
-                gatt.discoverServices()
-            } catch (_: Throwable) {}
+            try { gatt.discoverServices() } catch (_: Throwable) {}
         }
 
+        @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                val preferredSvc = gatt.getService(HUD_SERVICE_UUID)
-                var foundChar = preferredSvc?.getCharacteristic(HUD_RX_CHAR_UUID)
+                val svc = gatt.getService(MOTONAV_SERVICE_UUID)
+                rxCharacteristic = svc?.getCharacteristic(MOTONAV_RX_UUID)
+                val txChar = svc?.getCharacteristic(MOTONAV_TX_UUID)
 
-                if (foundChar == null) {
-                    for (service in gatt.services) {
-                        val svcUuid = service.uuid.toString().lowercase(Locale.US)
-                        if (svcUuid.startsWith("00001800") || svcUuid.startsWith("00001801")) continue
-                        for (ch in service.characteristics) {
-                            val props = ch.properties
-                            val canWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
-                                           (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
-                            if (canWrite) {
-                                foundChar = ch
-                                break
-                            }
+                if (txChar != null) {
+                    gatt.setCharacteristicNotification(txChar, true)
+                    txChar.getDescriptor(CCCD_UUID)?.let { desc ->
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                            @Suppress("DEPRECATION")
+                            gatt.writeDescriptor(desc)
                         }
-                        if (foundChar != null) break
                     }
                 }
 
-                writeCharacteristic = foundChar
-                statusText = if (foundChar != null) {
-                    "HUD Linked (${foundChar.uuid.toString().substring(0, 8)})"
-                } else {
-                    "Connected (No Writable Char)"
-                }
+                statusText = if (rxCharacteristic != null) "HUD Linked (MotoNav-Bridge)" else "Connected (RX Char Missing)"
+                pushCfgPacket()
                 pushHudTelemetry()
+            }
+        }
+
+        @Deprecated("Deprecated in Android")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            val raw = String(characteristic.value ?: return, Charsets.UTF_8)
+            txBuffer.append(raw)
+            val nl = txBuffer.indexOf("\n")
+            if (nl >= 0) {
+                val line = txBuffer.substring(0, nl).trim()
+                txBuffer.delete(0, nl + 1)
+                if (line.isNotEmpty()) handleEsp32Command(line)
+            } else if (raw.trim().startsWith("{") && raw.trim().endsWith("}")) {
+                txBuffer.clear()
+                handleEsp32Command(raw.trim())
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun pushHudTelemetry() {
-        val tripKm = tripDistanceMeters / 1000.0
-        val journeyKm = totalJourneyMeters / 1000.0
-        val avgSpd = if (movingTimeSeconds > 5L) ((tripKm / (movingTimeSeconds / 3600.0))).toInt() else 0
+    private fun writeJsonToEsp32(jsonStr: String) {
+        lastSentJson = jsonStr
+        val gatt = bluetoothGatt ?: return
+        val ch = rxCharacteristic ?: return
+        if (connectedDeviceAddress.isBlank()) return
 
-        val pkt = JSONObject().apply {
-            put("spd", liveSpeedKmh)
-            put("maxSpd", maxSpeedKmh)
-            put("avgSpd", avgSpd)
-            put("lim", speedLimitKmh)
-            put("tripKm", String.format(Locale.US, "%.2f", tripKm))
-            put("journeyKm", String.format(Locale.US, "%.2f", journeyKm))
-            put("durS", totalDurationSeconds)
-            put("elevGain", elevationGainMeters.toInt())
-            put("elevLoss", elevationLossMeters.toInt())
-            put("alt", liveAltMeters)
-            put("hdg", liveBearing.toInt())
-            put("dest", routeSummaryTitle)
-            put("eta", etaSummary)
-            put("turn", nextTurnBanner)
-            put("active", isRouteActive)
-            put("skin", clusterSkinIdx)
-            put("night", isNightActive())
-            put("c24", clock24h)
-        }.toString()
-        lastSentJson = pkt
-
-        val gatt = bluetoothGatt
-        val ch = writeCharacteristic
-        if (gatt != null && ch != null && connectedDeviceAddress.isNotBlank()) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    statusText = "BT Connect Permission Needed"
-                    return
-                }
-
-                val payload = (pkt + "\n").toByteArray(Charsets.UTF_8)
-                val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                } else {
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                }
-
-                val chunkSize = 20
-                var offset = 0
-                while (offset < payload.size) {
-                    val end = minOf(offset + chunkSize, payload.size)
-                    val slice = payload.copyOfRange(offset, end)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeCharacteristic(ch, slice, writeType)
-                    } else {
-                        ch.writeType = writeType
-                        @Suppress("DEPRECATION")
-                        ch.value = slice
-                        @Suppress("DEPRECATION")
-                        gatt.writeCharacteristic(ch)
-                    }
-                    offset = end
-                }
-            } catch (t: Throwable) {
-                statusText = "BLE Write Err: ${t.message}"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+            ) {
+                statusText = "BT Connect Permission Needed"
+                return
             }
+
+            val payload = jsonStr.toByteArray(Charsets.UTF_8)
+            val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            } else {
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(ch, payload, writeType)
+            } else {
+                ch.writeType = writeType
+                @Suppress("DEPRECATION")
+                ch.value = payload
+                @Suppress("DEPRECATION")
+                gatt.writeCharacteristic(ch)
+            }
+        } catch (t: Throwable) {
+            statusText = "BLE Write Err: ${t.message}"
+        }
+    }
+
+    fun pushCfgPacket() {
+        val cRem = (chainIntervalKm - chainDoneKm).toInt().coerceAtLeast(0)
+        val oRem = (oilIntervalKm - oilDoneKm).toInt().coerceAtLeast(0)
+        val fRem = (filterIntervalKm - filterDoneKm).toInt().coerceAtLeast(0)
+        val cfgPkt = JSONObject().apply {
+            put("type", "cfg")
+            put("skin", clusterSkinIdx)
+            put("c24", clock24h)
+            put("wx", weatherSummary)
+            put("cRem", cRem)
+            put("cInt", chainIntervalKm)
+            put("oRem", oRem)
+            put("oInt", oilIntervalKm)
+            put("fRem", fRem)
+            put("fInt", filterIntervalKm)
+        }.toString()
+        writeJsonToEsp32(cfgPkt)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun pushHudTelemetry() {
+        val nowStr = SimpleDateFormat(if (clock24h) "HH:mm" else "hh:mm a", Locale.US).format(Date())
+        if (isRouteActive) {
+            val navPkt = JSONObject().apply {
+                put("type", "nav")
+                put("active", true)
+                put("maneuver", lastStepDir)
+                put("distance", lastStepDist)
+                put("road", lastStepRoad)
+                put("then", lastStepThen)
+                put("eta", etaSummary)
+                put("speed", "$liveSpeedKmh km/h")
+                put("time", nowStr)
+                put("overspeed", liveSpeedKmh > speedLimitKmh)
+                put("night", isNightActive())
+                put("alt", liveAltMeters)
+                put("lat", liveLat)
+                put("lon", liveLon)
+                put("bearing", liveBearing.toInt())
+                put("destBearing", liveBearing.toInt())
+                put("progress", 0)
+            }.toString()
+            writeJsonToEsp32(navPkt)
+        } else {
+            val statusPkt = JSONObject().apply {
+                put("type", "status")
+                put("battery", phoneBatteryPct)
+                put("night", isNightActive())
+                put("alt", liveAltMeters)
+                put("media", mediaTitle)
+                put("time", nowStr)
+                put("lat", liveLat)
+                put("lon", liveLon)
+            }.toString()
+            writeJsonToEsp32(statusPkt)
         }
     }
 
