@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -358,6 +359,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                 MotoNavBridgeService.liveLon = bestLast.longitude
                 MotoNavBridgeService.hasRealGps = true
                 if (bestLast.hasAccuracy()) MotoNavBridgeService.liveAccuracyMeters = bestLast.accuracy.toInt()
+                if (bestLast.hasAltitude()) MotoNavBridgeService.liveAltMeters = bestLast.altitude.toInt()
                 smartTileMap.setUserLocation(bestLast.latitude, bestLast.longitude, currentHeadingDeg)
                 if (!initialZoomDone) {
                     initialZoomDone = true
@@ -675,7 +677,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
             }
         )
 
-        // Press-and-Hold Place Selection & Directions Prompt Card
         holdSelectCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE

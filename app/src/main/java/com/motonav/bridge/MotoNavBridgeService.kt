@@ -47,7 +47,6 @@ class MotoNavBridgeService : Service() {
         private const val CHANNEL_ID = "motonav_bridge_channel"
         private const val NOTIF_ID = 1001
 
-        // Typical UART/HUD BLE UUIDs (customize if your ESP32 firmware uses specific UUIDs)
         private val HUD_SERVICE_UUID = UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
         private val HUD_RX_CHAR_UUID = UUID.fromString("6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
 
@@ -92,6 +91,12 @@ class MotoNavBridgeService : Service() {
 
         @Volatile
         var liveAccuracyMeters: Int = 0
+
+        @Volatile
+        var elevationGainMeters: Double = 0.0
+
+        @Volatile
+        var elevationLossMeters: Double = 0.0
 
         @Volatile
         var phoneBatteryPct: Int = 100
@@ -142,7 +147,22 @@ class MotoNavBridgeService : Service() {
         var tripDistanceMeters: Double = 0.0
 
         @Volatile
+        var totalJourneyMeters: Double = 0.0
+
+        @Volatile
+        var activeJourneyMeters: Double = 0.0
+
+        @Volatile
         var movingTimeSeconds: Long = 0L
+
+        @Volatile
+        var totalDurationSeconds: Long = 0L
+
+        @Volatile
+        var activeJourneySeconds: Long = 0L
+
+        @Volatile
+        var activeJourneyMaxSpeedKmh: Int = 0
 
         @Volatile
         var voiceEnabled: Boolean = true
@@ -184,6 +204,7 @@ class MotoNavBridgeService : Service() {
     private var bleScanner: BluetoothLeScanner? = null
     private var isScanning = false
     private var lastLocation: Location? = null
+    private var lastAltitudeMeters: Double? = null
     private val waypoints = mutableListOf<Triple<Double, Double, String>>()
 
     private val locationListener = object : LocationListener {
@@ -204,17 +225,36 @@ class MotoNavBridgeService : Service() {
             liveLon = loc.longitude
             hasRealGps = true
             if (loc.hasAccuracy()) liveAccuracyMeters = loc.accuracy.toInt()
-            if (loc.hasAltitude()) liveAltMeters = loc.altitude.toInt()
             if (loc.hasBearing() && effectiveSpeed > 2) liveBearing = loc.bearing
+
+            if (loc.hasAltitude()) {
+                val alt = loc.altitude
+                liveAltMeters = alt.toInt()
+                val prevAlt = lastAltitudeMeters
+                if (prevAlt != null && effectiveSpeed > 0) {
+                    val deltaAlt = alt - prevAlt
+                    if (deltaAlt > 1.0) elevationGainMeters += deltaAlt
+                    else if (deltaAlt < -1.0) elevationLossMeters += (-deltaAlt)
+                }
+                lastAltitudeMeters = alt
+            }
 
             liveSpeedKmh = effectiveSpeed
             if (effectiveSpeed > maxSpeedKmh) maxSpeedKmh = effectiveSpeed
+            if (isRouteActive && effectiveSpeed > activeJourneyMaxSpeedKmh) {
+                activeJourneyMaxSpeedKmh = effectiveSpeed
+            }
 
             if (prev != null && effectiveSpeed > 1 && movedMeters in 2.0..500.0) {
                 tripDistanceMeters += movedMeters
+                totalJourneyMeters += movedMeters
+                if (isRouteActive) {
+                    activeJourneyMeters += movedMeters
+                }
                 chainDoneKm += movedMeters / 1000.0
                 oilDoneKm += movedMeters / 1000.0
                 filterDoneKm += movedMeters / 1000.0
+                saveCumulativeStats()
             }
 
             lastLocation = loc
@@ -229,8 +269,12 @@ class MotoNavBridgeService : Service() {
 
     private val tickerRunnable = object : Runnable {
         override fun run() {
+            totalDurationSeconds += 1L
             if (liveSpeedKmh > 1) {
                 movingTimeSeconds += 1L
+            }
+            if (isRouteActive) {
+                activeJourneySeconds += 1L
             }
             pushHudTelemetry()
             handler.postDelayed(this, 1000L)
@@ -260,6 +304,7 @@ class MotoNavBridgeService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(tickerRunnable)
+        saveCumulativeStats()
         stopBleScan(clearOld = false)
         try {
             locationManager?.removeUpdates(locationListener)
@@ -287,6 +332,19 @@ class MotoNavBridgeService : Service() {
         filterIntervalKm = sp.getInt("filterInt", 6000)
         filterDoneKm = sp.getFloat("filterDone", 0f).toDouble()
         savedBleAddress = sp.getString("savedBleAddr", "") ?: ""
+        totalJourneyMeters = sp.getFloat("totalJourneyM", 0f).toDouble()
+        totalDurationSeconds = sp.getLong("totalDurationS", 0L)
+        elevationGainMeters = sp.getFloat("elevGainM", 0f).toDouble()
+        elevationLossMeters = sp.getFloat("elevLossM", 0f).toDouble()
+    }
+
+    private fun saveCumulativeStats() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putFloat("totalJourneyM", totalJourneyMeters.toFloat())
+            .putLong("totalDurationS", totalDurationSeconds)
+            .putFloat("elevGainM", elevationGainMeters.toFloat())
+            .putFloat("elevLossM", elevationLossMeters.toFloat())
+            .apply()
     }
 
     fun isNightActive(): Boolean {
@@ -334,8 +392,14 @@ class MotoNavBridgeService : Service() {
 
     fun resetTripStats() {
         tripDistanceMeters = 0.0
+        activeJourneyMeters = 0.0
         movingTimeSeconds = 0L
+        activeJourneySeconds = 0L
         maxSpeedKmh = 0
+        activeJourneyMaxSpeedKmh = 0
+        elevationGainMeters = 0.0
+        elevationLossMeters = 0.0
+        saveCumulativeStats()
         pushHudTelemetry()
     }
 
@@ -486,6 +550,9 @@ class MotoNavBridgeService : Service() {
     }
 
     fun startActiveNavigation() {
+        activeJourneyMeters = 0.0
+        activeJourneySeconds = 0L
+        activeJourneyMaxSpeedKmh = liveSpeedKmh
         isRouteActive = true
         isRoutePreview = false
         navStatusText = "Navigating"
@@ -630,6 +697,10 @@ class MotoNavBridgeService : Service() {
                     liveLon = last.longitude
                     hasRealGps = true
                     if (last.hasAccuracy()) liveAccuracyMeters = last.accuracy.toInt()
+                    if (last.hasAltitude()) {
+                        liveAltMeters = last.altitude.toInt()
+                        lastAltitudeMeters = last.altitude
+                    }
                     lastLocation = last
                     break
                 }
@@ -807,9 +878,22 @@ class MotoNavBridgeService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun pushHudTelemetry() {
+        val tripKm = tripDistanceMeters / 1000.0
+        val journeyKm = totalJourneyMeters / 1000.0
+        val avgSpd = if (movingTimeSeconds > 5L) ((tripKm / (movingTimeSeconds / 3600.0))).toInt() else 0
+
         val pkt = JSONObject().apply {
             put("spd", liveSpeedKmh)
+            put("maxSpd", maxSpeedKmh)
+            put("avgSpd", avgSpd)
             put("lim", speedLimitKmh)
+            put("tripKm", String.format(Locale.US, "%.2f", tripKm))
+            put("journeyKm", String.format(Locale.US, "%.2f", journeyKm))
+            put("durS", totalDurationSeconds)
+            put("elevGain", elevationGainMeters.toInt())
+            put("elevLoss", elevationLossMeters.toInt())
+            put("alt", liveAltMeters)
+            put("hdg", liveBearing.toInt())
             put("dest", routeSummaryTitle)
             put("eta", etaSummary)
             put("turn", nextTurnBanner)
