@@ -7,7 +7,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -852,10 +851,14 @@ class MotoNavBridgeService : Service() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connectedDeviceAddress = gatt.device?.address ?: savedBleAddress
-                statusText = "Connected"
+                statusText = "Connected (Negotiating MTU...)"
                 try {
-                    gatt.discoverServices()
-                } catch (_: Throwable) {}
+                    if (!gatt.requestMtu(512)) {
+                        gatt.discoverServices()
+                    }
+                } catch (_: Throwable) {
+                    try { gatt.discoverServices() } catch (_: Throwable) {}
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedDeviceAddress = ""
                 writeCharacteristic = null
@@ -867,17 +870,49 @@ class MotoNavBridgeService : Service() {
             }
         }
 
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            statusText = "Connected (MTU $mtu)"
+            try {
+                gatt.discoverServices()
+            } catch (_: Throwable) {}
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                val svc = gatt.getService(HUD_SERVICE_UUID)
-                writeCharacteristic = svc?.getCharacteristic(HUD_RX_CHAR_UUID)
+                val preferredSvc = gatt.getService(HUD_SERVICE_UUID)
+                var foundChar = preferredSvc?.getCharacteristic(HUD_RX_CHAR_UUID)
+
+                if (foundChar == null) {
+                    for (service in gatt.services) {
+                        val svcUuid = service.uuid.toString().lowercase(Locale.US)
+                        if (svcUuid.startsWith("00001800") || svcUuid.startsWith("00001801")) continue
+                        for (ch in service.characteristics) {
+                            val props = ch.properties
+                            val canWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
+                                           (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+                            if (canWrite) {
+                                foundChar = ch
+                                break
+                            }
+                        }
+                        if (foundChar != null) break
+                    }
+                }
+
+                writeCharacteristic = foundChar
+                statusText = if (foundChar != null) {
+                    "HUD Linked (${foundChar.uuid.toString().substring(0, 8)})"
+                } else {
+                    "Connected (No Writable Char)"
+                }
                 pushHudTelemetry()
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun pushHudTelemetry() {
+    fun pushHudTelemetry() {
         val tripKm = tripDistanceMeters / 1000.0
         val journeyKm = totalJourneyMeters / 1000.0
         val avgSpd = if (movingTimeSeconds > 5L) ((tripKm / (movingTimeSeconds / 3600.0))).toInt() else 0
@@ -900,6 +935,7 @@ class MotoNavBridgeService : Service() {
             put("active", isRouteActive)
             put("skin", clusterSkinIdx)
             put("night", isNightActive())
+            put("c24", clock24h)
         }.toString()
         lastSentJson = pkt
 
@@ -912,9 +948,16 @@ class MotoNavBridgeService : Service() {
                 ) return
 
                 val payload = (pkt + "\n").toByteArray(Charsets.UTF_8)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
                 } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    gatt.writeCharacteristic(ch, payload, writeType)
+                } else {
+                    ch.writeType = writeType
                     @Suppress("DEPRECATION")
                     ch.value = payload
                     @Suppress("DEPRECATION")

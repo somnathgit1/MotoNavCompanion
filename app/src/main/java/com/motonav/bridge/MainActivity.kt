@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -30,8 +31,10 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -40,6 +43,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.OverScroller
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -72,11 +76,11 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.math.tan
 
 class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListener {
@@ -110,19 +114,16 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
     private var searchRunnable: Runnable? = null
     private var suppressTextWatcher = false
 
-    // Top Search & Suggestions
     private lateinit var topSearchCard: LinearLayout
     private lateinit var searchInput: EditText
     private lateinit var clearBtn: TextView
     private lateinit var suggestionsContainer: LinearLayout
     private lateinit var suggestionsScroll: ScrollView
 
-    // Active Turn Banner
     private lateinit var activeTurnBanner: LinearLayout
     private lateinit var bannerDistText: TextView
     private lateinit var bannerRoadText: TextView
 
-    // Right FABs & Left Speed/Clock HUD
     private lateinit var layerBadgeText: TextView
     private lateinit var tiltBadgeText: TextView
     private lateinit var recenterFab: LinearLayout
@@ -132,7 +133,6 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
     private lateinit var speedText: TextView
     private lateinit var speedBadge: LinearLayout
 
-    // Bottom Cards
     private lateinit var holdSelectCard: LinearLayout
     private lateinit var holdCoordsText: TextView
 
@@ -156,17 +156,14 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
     private lateinit var stepsSheetCard: LinearLayout
     private lateinit var stepsItemsList: LinearLayout
 
-    // Tab Pages
     private lateinit var mapPageContainer: FrameLayout
     private lateinit var statsPageScroll: ScrollView
     private lateinit var hudPageScroll: ScrollView
 
-    // Trips & Journey Tab Views
     private lateinit var tripOverviewText: TextView
     private lateinit var journeyDetailText: TextView
     private lateinit var elevationDetailText: TextView
 
-    // Smart HUD Tab Views
     private lateinit var bleStatusText: TextView
     private lateinit var savedBleText: TextView
     private lateinit var hudTelemetryMirrorText: TextView
@@ -1657,7 +1654,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
             typeface = Typeface.DEFAULT_BOLD
         }
         val hdrSub = TextView(this).apply {
-            text = "ESP32 Live Sync • Trip & Elevation Mirror • Cluster Skins"
+            text = "ESP32 MTU-512 Sync • Trip & Elevation Mirror • Cluster Skins"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 12f
         }
@@ -2463,6 +2460,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
         private var userLat: Double? = null
         private var userLon: Double? = null
         private var headingDeg = 0f
+        private var displayHeadingDeg = 0f
 
         private var destLat: Double? = null
         private var destLon: Double? = null
@@ -2473,12 +2471,17 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
         var onPressAndHold: ((Double, Double) -> Unit)? = null
         var onUserPanned: (() -> Unit)? = null
 
-        private val tileCache = ConcurrentHashMap<String, Bitmap>()
+        private val tileCache = object : LruCache<String, Bitmap>(320) {}
         private val inFlight = ConcurrentHashMap<String, Boolean>()
         private val tilePool = Executors.newFixedThreadPool(8)
         private val holdHandler = Handler(Looper.getMainLooper())
         private var holdRunnable: Runnable? = null
         private var triggeredLongHold = false
+
+        private val scroller = OverScroller(context)
+        private var velocityTracker: VelocityTracker? = null
+        private var lastFlingX = 0
+        private var lastFlingY = 0
 
         private var lastTouchX = 0f
         private var lastTouchY = 0f
@@ -2486,6 +2489,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
         private var downY = 0f
         private var initialPinchDist = 0f
 
+        private val tilePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val horizonFadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#660F172A")
@@ -2514,56 +2518,77 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
         private val destPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#DC2626") }
         private val poiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EA580C") }
 
+        init {
+            setLayerType(LAYER_TYPE_HARDWARE, null)
+        }
+
         fun setCenter(lat: Double, lon: Double, z: Double) {
+            scroller.forceFinished(true)
             centerLat = lat
             centerLon = lon
             zoom = z.coerceIn(4.0, 18.0)
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setUserLocation(lat: Double, lon: Double, heading: Float) {
             userLat = lat
             userLon = lon
             headingDeg = heading
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setHeading(heading: Float) {
             headingDeg = heading
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setLayerMode(mode: Int) {
             layerMode = mode
-            tileCache.clear()
-            invalidate()
+            tileCache.evictAll()
+            postInvalidateOnAnimation()
         }
 
         fun set3DMode(is3D: Boolean) {
             tilt3D = is3D
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setDestinationPin(lat: Double, lon: Double) {
             destLat = lat
             destLon = lon
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun clearDestinationPin() {
             destLat = null
             destLon = null
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setRoutePoints(pts: List<Pair<Double, Double>>) {
             routePts = pts
-            invalidate()
+            postInvalidateOnAnimation()
         }
 
         fun setPoiPins(pts: List<Pair<Double, Double>>) {
             poiPts = pts
-            invalidate()
+            postInvalidateOnAnimation()
+        }
+
+        override fun computeScroll() {
+            if (scroller.computeScrollOffset()) {
+                val dx = (scroller.currX - lastFlingX).toFloat()
+                val dy = (scroller.currY - lastFlingY).toFloat()
+                lastFlingX = scroller.currX
+                lastFlingY = scroller.currY
+                val zInt = zoom.toInt().coerceIn(3, 18)
+                val tilePx = 256.0 * 2.0.pow(zoom - zInt)
+                val newTx = lonToTileX(centerLon, zInt) - dx / tilePx
+                val newTy = latToTileY(centerLat, zInt) - dy / tilePx
+                centerLon = tileXToLon(newTx, zInt)
+                centerLat = tileYToLat(newTy, zInt)
+                postInvalidateOnAnimation()
+            }
         }
 
         private fun lonToTileX(lon: Double, z: Int): Double = (lon + 180.0) / 360.0 * (1 shl z)
@@ -2592,7 +2617,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
             val wx = ((x % maxT) + maxT) % maxT
             if (y < 0 || y >= maxT) return null
             val key = "$layerMode/$z/$wx/$y"
-            tileCache[key]?.let { return it }
+            tileCache.get(key)?.let { return it }
             if (inFlight.putIfAbsent(key, true) == null) {
                 tilePool.execute {
                     try {
@@ -2605,9 +2630,8 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                         if (conn.responseCode == 200) {
                             val bmp = BitmapFactory.decodeStream(conn.inputStream)
                             if (bmp != null) {
-                                if (tileCache.size > 240) tileCache.clear()
-                                tileCache[key] = bmp
-                                postInvalidate()
+                                tileCache.put(key, bmp)
+                                postInvalidateOnAnimation()
                             }
                         }
                     } catch (_: Throwable) {
@@ -2652,6 +2676,16 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
             super.onDraw(canvas)
             if (width <= 0 || height <= 0) return
 
+            var diff = headingDeg - displayHeadingDeg
+            while (diff < -180f) diff += 360f
+            while (diff > 180f) diff -= 360f
+            if (abs(diff) > 0.4f) {
+                displayHeadingDeg = (displayHeadingDeg + diff * 0.25f + 360f) % 360f
+                postInvalidateOnAnimation()
+            } else {
+                displayHeadingDeg = headingDeg
+            }
+
             bgPaint.color = if (layerMode == 3) Color.parseColor("#0F172A") else Color.parseColor("#E2E8F0")
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
@@ -2669,10 +2703,22 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                 for (ty in startY..(startY + rows)) {
                     val left = (width / 2.0 + (tx - centerTx) * tilePx).toFloat()
                     val top = (height / 2.0 + (ty - centerTy) * tilePx).toFloat()
+                    val dst = RectF(left, top, left + tilePx + 1f, top + tilePx + 1f)
                     val bmp = getOrFetchTile(zInt, tx, ty)
                     if (bmp != null) {
-                        val dst = RectF(left, top, left + tilePx + 1f, top + tilePx + 1f)
-                        canvas.drawBitmap(bmp, null, dst, null)
+                        canvas.drawBitmap(bmp, null, dst, tilePaint)
+                    } else if (zInt > 4) {
+                        val maxT = 1 shl (zInt - 1)
+                        val pwx = (((tx shr 1) % maxT) + maxT) % maxT
+                        val pty = ty shr 1
+                        val parentBmp = tileCache.get("$layerMode/${zInt - 1}/$pwx/$pty")
+                        if (parentBmp != null) {
+                            val half = parentBmp.width / 2
+                            val sx = (tx and 1) * half
+                            val sy = (ty and 1) * half
+                            val srcRect = Rect(sx, sy, sx + half, sy + half)
+                            canvas.drawBitmap(parentBmp, srcRect, dst, tilePaint)
+                        }
                     }
                 }
             }
@@ -2723,7 +2769,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
 
             canvas.save()
             canvas.translate(ux, uy)
-            canvas.rotate(headingDeg)
+            canvas.rotate(displayHeadingDeg)
 
             val cone = Path().apply {
                 moveTo(0f, 0f)
@@ -2765,15 +2811,19 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
             val zInt = zoom.toInt().coerceIn(3, 18)
             val tilePx = 256.0 * 2.0.pow(zoom - zInt)
 
+            if (velocityTracker == null) velocityTracker = VelocityTracker.obtain()
+            velocityTracker?.addMovement(event)
+
             if (event.pointerCount == 2) {
                 cancelHoldTimer()
+                scroller.forceFinished(true)
                 val dx = event.getX(0) - event.getX(1)
                 val dy = event.getY(0) - event.getY(1)
                 val dist = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
                 if (initialPinchDist > 10f && dist > 10f) {
                     val ratio = dist / initialPinchDist
                     zoom = (zoom + ln(ratio.toDouble()) / ln(2.0)).coerceIn(4.0, 18.0)
-                    invalidate()
+                    postInvalidateOnAnimation()
                 }
                 initialPinchDist = dist
                 return true
@@ -2783,6 +2833,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
 
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    scroller.forceFinished(true)
                     lastTouchX = event.x
                     lastTouchY = event.y
                     downX = event.x
@@ -2805,7 +2856,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                     if (distFromDown > 14.0) {
                         cancelHoldTimer()
                     }
-                    if (!triggeredLongHold && Math.hypot(dx.toDouble(), dy.toDouble()) > 3.0) {
+                    if (!triggeredLongHold && Math.hypot(dx.toDouble(), dy.toDouble()) > 2.0) {
                         val newTx = lonToTileX(centerLon, zInt) - dx / tilePx
                         val newTy = latToTileY(centerLat, zInt) - dy / tilePx
                         centerLon = tileXToLon(newTx, zInt)
@@ -2813,7 +2864,7 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                         lastTouchX = event.x
                         lastTouchY = event.y
                         onUserPanned?.invoke()
-                        invalidate()
+                        postInvalidateOnAnimation()
                     }
                     return true
                 }
@@ -2824,8 +2875,18 @@ class MainActivity : AppCompatActivity(), OnMapReadyCallback, SensorEventListene
                         if (moved < 14.0) {
                             val (lat, lon) = screenToLatLon(event.x, event.y, zInt, tilePx)
                             onSingleTap?.invoke(lat, lon)
+                        } else {
+                            velocityTracker?.computeCurrentVelocity(1000)
+                            val vx = (velocityTracker?.xVelocity ?: 0f).toInt()
+                            val vy = (velocityTracker?.yVelocity ?: 0f).toInt()
+                            lastFlingX = 0
+                            lastFlingY = 0
+                            scroller.fling(0, 0, vx, vy, -4000, 4000, -4000, 4000)
+                            postInvalidateOnAnimation()
                         }
                     }
+                    velocityTracker?.recycle()
+                    velocityTracker = null
                     return true
                 }
             }
