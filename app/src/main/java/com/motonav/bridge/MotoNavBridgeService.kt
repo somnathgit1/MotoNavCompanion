@@ -846,12 +846,33 @@ class MotoNavBridgeService : NotificationListenerService(), LocationListener {
                 val startCoords = if (fromText.equals("My Location", true) || fromText.isBlank()) {
                     Pair(liveLat, liveLon)
                 } else {
-                    geocodeText(fromText) ?: Pair(liveLat, liveLon)
+                    val fromGeo = geocodeText(fromText)
+                    if (fromGeo != null) Pair(fromGeo.first, fromGeo.second) else Pair(liveLat, liveLon)
                 }
                 val dest = geocodeText(toText) ?: return@Thread
-                fetchAndStoreRoute(startCoords.first, startCoords.second, dest.first, dest.second, dest.third, autoStart = false)
+                fetchAndStoreRoute(
+                    startCoords.first,
+                    startCoords.second,
+                    dest.first,
+                    dest.second,
+                    dest.third,
+                    autoStart = false
+                )
             } catch (_: Throwable) {}
         }.start()
+    }
+
+    private fun syncHudPacket(destLabel: String, etaText: String, turnText: String) {
+        try {
+            val pkt = JSONObject().apply {
+                put("dest", destLabel)
+                put("eta", etaText)
+                put("turn", turnText)
+                put("spd", liveSpeedKmh)
+                put("active", isRouteActive)
+            }.toString()
+            lastSentJson = pkt
+        } catch (_: Throwable) {}
     }
 
     fun routeToCoordinates(lat: Double, lon: Double, label: String, autoStart: Boolean = false) {
